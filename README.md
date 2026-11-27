@@ -11,7 +11,7 @@ Interface languages: English · Русский · Українська · Españ
 ## Made with Lily Cut
 
 - 🎸 [A concert under the black sun — “You could be mine”](https://www.tiktok.com/@6th_gate_animation/video/7709631365553098006) — realistic live concert, full song
-- ❄️ [6th_Gate_Mortificatio](https://www.tiktok.com/@6th_gate_animation/video/7699939908173057302)
+- ❄️ [6th_Gate_Mortificatio](https://www.tiktok.com/@6th_gate_animation/video/7699939908173057302) - psyhological AMV
 
 ---
 
