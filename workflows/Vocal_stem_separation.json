@@ -1,0 +1,210 @@
+{
+ "last_node_id": 5,
+ "last_link_id": 3,
+ "nodes": [
+  {
+   "id": 1,
+   "type": "LoadAudio",
+   "pos": [
+    0,
+    120
+   ],
+   "size": [
+    380,
+    140
+   ],
+   "flags": {},
+   "order": 0,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "AUDIO",
+     "type": "AUDIO",
+     "links": [
+      1
+     ],
+     "slot_index": 0
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "LoadAudio"
+   },
+   "title": "Song (the same file as in Lily Cut)",
+   "widgets_values": [
+    "song.mp3",
+    null,
+    ""
+   ]
+  },
+  {
+   "id": 2,
+   "type": "AudioSeparation",
+   "pos": [
+    430,
+    120
+   ],
+   "size": [
+    320,
+    170
+   ],
+   "flags": {},
+   "order": 1,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "audio",
+     "type": "AUDIO",
+     "link": 1
+    }
+   ],
+   "outputs": [
+    {
+     "name": "Bass",
+     "type": "AUDIO",
+     "links": null
+    },
+    {
+     "name": "Drums",
+     "type": "AUDIO",
+     "links": null
+    },
+    {
+     "name": "Other",
+     "type": "AUDIO",
+     "links": null
+    },
+    {
+     "name": "Vocals",
+     "type": "AUDIO",
+     "links": [
+      2,
+      3
+     ],
+     "slot_index": 3
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "AudioSeparation"
+   },
+   "widgets_values": [
+    "half_sine",
+    16,
+    0.5
+   ]
+  },
+  {
+   "id": 3,
+   "type": "SaveAudio",
+   "pos": [
+    800,
+    80
+   ],
+   "size": [
+    340,
+    120
+   ],
+   "flags": {},
+   "order": 2,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "audio",
+     "type": "AUDIO",
+     "link": 2
+    }
+   ],
+   "outputs": [],
+   "properties": {
+    "Node name for S&R": "SaveAudio"
+   },
+   "title": "Save vocals -> upload to Lily Cut",
+   "widgets_values": [
+    "audio/vocals_for_lilycut"
+   ]
+  },
+  {
+   "id": 4,
+   "type": "PreviewAudio",
+   "pos": [
+    800,
+    250
+   ],
+   "size": [
+    340,
+    90
+   ],
+   "flags": {},
+   "order": 3,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "audio",
+     "type": "AUDIO",
+     "link": 3
+    }
+   ],
+   "outputs": [],
+   "properties": {
+    "Node name for S&R": "PreviewAudio"
+   },
+   "widgets_values": [
+    null
+   ]
+  },
+  {
+   "id": 5,
+   "type": "MarkdownNote",
+   "pos": [
+    0,
+    320
+   ],
+   "size": [
+    750,
+    330
+   ],
+   "flags": {},
+   "order": 4,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [],
+   "properties": {},
+   "title": "How to use",
+   "widgets_values": [
+    "## Vocal stem for Lily Cut\n\n1. In **LoadAudio** pick the same song file that is loaded in Lily Cut (the whole song, no trimming).\n2. Queue. The first run downloads the Demucs model (HDemucs MUSDB+, a few hundred MB, into the torch cache).\n3. Listen to **Preview**: only the voice should remain. Faint instrument bleed in pauses is fine.\n4. The file appears in `ComfyUI/output/audio/vocals_for_lilycut_00001_.flac`.\n5. Lily Cut → Library → Music → “🎤 Vocal stem” on the track → upload this file.\n\nNeeds the **audio-separation-nodes-comfyui** custom nodes (christian-byrne).\n**Clicks at chunk joins:** chunk_overlap 0.5–1.0. **Out of VRAM:** chunk_length 8–10."
+   ],
+   "color": "#432",
+   "bgcolor": "#653"
+  }
+ ],
+ "links": [
+  [
+   1,
+   1,
+   0,
+   2,
+   0,
+   "AUDIO"
+  ],
+  [
+   2,
+   2,
+   3,
+   3,
+   0,
+   "AUDIO"
+  ],
+  [
+   3,
+   2,
+   3,
+   4,
+   0,
+   "AUDIO"
+  ]
+ ],
+ "groups": [],
+ "config": {},
+ "extra": {},
+ "version": 0.4
+}

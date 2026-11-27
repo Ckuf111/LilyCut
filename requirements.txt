@@ -1,0 +1,9 @@
+# Lily Cut itself uses only the Python standard library.
+# Music analysis (tempo, bars, vocal activity):
+librosa
+soundfile
+# Optional: auto-lyrics from the vocal stem
+# faster-whisper
+# Optional: extract vocals inside Lily Cut (heavy, pulls torch); a vocal stem from Suno/UVR5/ComfyUI works too
+# demucs
+# The invisible watermark runs with the Python of your ComfyUI (it already has torch) — nothing to install here.

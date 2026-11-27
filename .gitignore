@@ -1,0 +1,13 @@
+# your library, projects, renders, tokens (never commit this folder)
+studio_data/
+# downloaded models
+models/*.jit
+models/*.pt
+__pycache__/
+*.pyc
+*.mp4
+*.mov
+*.wav
+*.flac
+.DS_Store
+Thumbs.db
