@@ -8,6 +8,11 @@ Interface languages: English · Русский · Українська · Españ
 
 > **A small request.** Lily Cut is free (MIT). If you publish something made with it, please mention **Lily Cut** in the description or credits. It is not required — it just helps the project. Thank you 💜
 
+## Made with Lily Cut
+
+- 🎸 [A concert under the black sun — “You could be mine”](https://www.tiktok.com/@6th_gate_animation/video/7709631365553098006) — realistic live concert, full song
+- ❄️ [Anime music video in a snowy city](https://www.tiktok.com/@6th_gate_animation/video/7699939908173057302)
+
 ---
 
 ## What it does
@@ -63,7 +68,7 @@ Why it exists: so AI-made videos stay recognizable as AI-made and the tool gets 
 
 ## Status
 
-Built and used for real music videos, tested end-to-end on a mock ComfyUI. Templates are tested best with bass; other instruments (especially drums) are less reliable — use several takes. Lip-sync quality depends on the shot: close-ups work best.
+Used for real music videos (see [Made with Lily Cut](#made-with-lily-cut)); the code is also tested end-to-end on a mock ComfyUI. Templates are tested best with bass; other instruments (especially drums) are less reliable — use several takes. Lip-sync quality depends on the shot: close-ups work best.
 
 ## Translations
 
