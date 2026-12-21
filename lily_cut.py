@@ -5,12 +5,12 @@ Run:  python lily_cut.py   ->  opens http://127.0.0.1:8765
 Standard library only; music analysis needs  pip install librosa soundfile  (and ffmpeg in PATH).
 UI languages: locales/*.json (the source language of the keys is Russian).
 """
-import argparse, base64, copy, datetime, json, os, random, re, shutil, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request, uuid, webbrowser
+import argparse, base64, copy, datetime, difflib, json, math, os, random, re, shutil, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request, uuid, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 
-LILYCUT_VERSION = "5.0"
-LILYCUT_URL = "https://github.com/Ckuf111/LilyCut"          # ссылка на репозиторий (впишем после публикации на GitHub); попадает в метаданные роликов
+LILYCUT_VERSION = "5.2.2"
+LILYCUT_URL = "https://github.com/Ckuf111/LilyCut"   # попадает в метаданные роликов
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "studio_data")
 FILES = os.path.join(DATA, "files")
@@ -68,6 +68,11 @@ INSTRUMENTS = [
   "lh_close":"close-up of {P} free left hand moving expressively through the air in time with <Audio 1>",
   "technique":"Microphone handling (always): {C} holds exactly one handheld microphone in the right hand, a few centimetres below the mouth, and never lets go of it; the left hand is free and gestures with the music.",
   "negatives":"no second microphone, no floating microphone","tested":False,"vocal":True},
+ {"id":"voice","name":"Голос без микрофона (только пение, руки свободны)","desc":"no microphone and no instrument","plays":"moves with the music","hold":"nothing in {P} hands","lookdown":"the floor",
+  "rh_close":"close-up of {P} right hand moving slowly through the air in time with <Audio 1>, the fingers spreading and closing",
+  "lh_close":"close-up of {P} left hand moving slowly through the air in time with <Audio 1>, the fingers spreading and closing",
+  "technique":"Hands (always): {C} holds nothing: no microphone and no instrument; both hands are free and move expressively with the music.",
+  "negatives":"no microphone, no instrument","tested":False,"vocal":True,"nomic":True},
 ]
 VOCAL_MIC_STAND = "a microphone on a stand in front of {O}"
 CHARACTERS = [{"id":"nova","name":"Nova","pron":"she","footwear":"sneakers",
@@ -82,7 +87,7 @@ DEFAULT_SETTINGS = {"hosts":["http://127.0.0.1:8000","http://127.0.0.1:8188"],"w
   "max_attempts":3,"poll_seconds":5,"lost_polls":6,"auto_resume":True,"audio_node_id":"","trim_node_id":"","multi_image_node_id":"","auto_stitch":True,"fade_out":1.5,"crf":14,"preset":"medium","ffmpeg_path":"",
   "vocal_db":-24,"vocal_beat_fill":0.3,"demucs_model":"htdemucs","whisper_model":"medium","whisper_language":"","overlay_opacity":0.6,"overlay_fade":0.3,"transition_frames":4,
   "credit_meta":True,"credit_author":"","credit_card":False,"credit_text":"Made with Lily Cut · AI video: MiniMax H3","credit_seconds":4,
-  "mark_enabled":True,"mark_python":"","mark_model":"",
+  "mark_enabled":True,"mark_python":"","mark_model":"","cv_python":"","headlock_rot":0.8,"headlock_zmax":1.5,"latent_tap_node_id":"","llm_url":"","llm_model":"","llm_key":"",
   "telegram_token":"","telegram_chat_id":"","telegram_api":"https://api.telegram.org","discord_webhook":"","notify_clip":False,"notify_photo":True,"notify_done":True,"notify_error":True,"notify_resume":True,"notify_stall":True}
 
 # ----------------------------------------------------------------------------- шаблоны сцен
@@ -215,6 +220,13 @@ GROUP_TEMPLATES += [
  G(id="g_crowd",title="Группа: глазами зрителя из толпы",energy=["med","high"],event=None,mode="hands",risk="medium",start="wide",end="wide",
    body="[Shot 1, 0-{end}s] Point-of-view shot from inside the crowd: raised hands and heads in the soft-focus foreground, and beyond them on {LOCN} the band plays: {ALL_PLAY}. The camera sways gently with the crowd and the stage lights pulse on the beats of <Audio 1>. Exactly {N} people on the stage."),
 ]
+# ---- дуэт по тексту песни (режим «по тексту»): реплики солистов по очереди. {LINE_SHOTS} собирается в compose() из времени строк
+VOCAL_TEMPLATES += [
+ GV(id="gv_lines",title="🎤 Дуэт по репликам: в кадре тот, кто поёт",energy=["low","med","high"],mode="sing",risk="medium",start="close face",end="medium-close",min_singers=2,
+   body="{LINE_SHOTS}"),
+ GV(id="gv_call",title="🎤 Дуэт: отвечают друг другу в одном кадре",energy=["low","med","high"],mode="sing",risk="HIGH",start="medium",end="medium",min_singers=2,
+   body="[Shot 1, 0-{end}s] Medium two-shot of {V_ALL}, facing each other at an angle so that both faces stay clearly visible to the camera. They sing in turns, answering each other line by line: each sings only their own lines and listens with closed lips while the other sings; on the shared lines they sing together and then look back at the camera.{REST_BEHIND}"),
+]
 EVENT_TOKEN_IDS = {"e_drop_face", "e_drop_hand", "e_out", "e_out_dark", "e_out_late", "e_dip", "e_rise", "g_drop", "g_out", "g_out_late"}
 for _t in TEMPLATES:
     if _t["id"] in EVENT_TOKEN_IDS:                   # события привязаны к границам ТАКТОВ, а не к долям клипа
@@ -222,6 +234,40 @@ for _t in TEMPLATES:
 SOLO_GROUP_OK = {"push", "face", "arc", "street", "m2", "m3", "m5", "m7", "e_drop_hand", "e_out", "e_out_dark", "e_out_late", "e_rise", "i1"}
 for _t in TEMPLATES: _t.setdefault("members", (1, 1)); _t["group_ok"] = _t["id"] in SOLO_GROUP_OK
 TEMPLATES += GROUP_TEMPLATES + VOCAL_TEMPLATES
+# ---- сюжетный кадр: действие из раскадровки (Проект → Сюжет). Тело собирает compose_story()
+TEMPLATES.append(dict(id="story",title="🎬 Сюжет: действие из раскадровки",energy=["low","med","high"],event=None,mode="story",risk="medium",start="story",end="story",
+                      requires=[],members=(1, 6),group_ok=True,body="{STORY_BODY}"))
+# ---- крупные планы (5.2): только лицо, глаза, губы, руки, профиль — без общих планов (не мылятся). Режим проекта «только крупные планы».
+# sing_ok: рот в кадре, липсинк возможен (в вокальном клипе фокус переходит на поющего). mouth: рта в кадре нет — вместо строки липсинка эта.
+# headlock: при склейке клип по умолчанию стабилизируется по лицу («камера на голове», см. lilycut_headlock.py).
+CU = lambda **k: {**dict(members=(1, 1), group_ok=True, requires=[], event=None, mode="close", closeup=True, vocal=False, sing_ok=False, mouth=""), **k}
+TEMPLATES += [
+ CU(id="cu_eyes",title="🔍 Глаза сверхкрупно (рта нет в кадре)",energy=["low","med","high"],risk="low",start="macro eyes",end="macro eyes",
+    mouth="{Pc} mouth stays below the frame for the whole shot: only the eyes and brows are visible, so no lips and no lip-sync are shown.",
+    body="[Shot 1, 0-{end}s] Extreme close-up of {C}'s eyes{FACEREF}, framed from the brows to the bridge of the nose; the mouth is below the frame. The lights of {LOCN} glint in {P} irises and {P} pupils react to the pulses of light on the beats; the eyelids blink slowly, the gaze drifts, then locks straight into the lens. The camera is almost still with a very slow push-in, extremely shallow depth of field."),
+ CU(id="cu_lips",title="🔍 Губы сверхкрупно (липсинк)",energy=["low","med","high"],risk="medium",start="macro lips",end="macro lips",sing_ok=True,
+    body="[Shot 1, 0-{end}s] Extreme close-up of {C}'s lips and chin{FACEREF}, framed from just below the nose to the chin; the eyes are above the frame. A faint gloss of light from {LOCN} slides across the lips with the beat and the breath is visible between phrases. Extremely shallow depth of field, the camera drifts very slightly."),
+ CU(id="cu_headlock",title="🔍 Камера «на голове»: лицо неподвижно, мир качается",energy=["med","high"],risk="medium",start="close face",end="close face",sing_ok=True,headlock=True,
+    body="[Shot 1, 0-{end}s] Head-mounted camera: a close-up of {C}'s face{FACEREF}, forehead to chin, that keeps exactly the same position and size in the frame for the whole shot, as if the camera were rigidly attached to {P} head. {Sc} moves {P} head with the rhythm, turning and tilting it, and the whole world behind {O}, {LOCN} with its lights, swings, tilts and rotates around the face. The face itself never moves within the frame."),
+ CU(id="cu_profile",title="🔍 Профиль в контровом свете",energy=["low","med"],risk="low",start="close profile",end="close face",sing_ok=True,
+    body="[Shot 1, 0-{end}s] Close-up of {C} in profile{FACEREF}, almost a silhouette against the dark: a cold rim light outlines the brow, the nose, the lips and the chin and catches single strands of {P} hair. {LOCN} is deep in shadow and softly out of focus behind {O}. The camera drifts slowly along the profile; near the end {S} turns {P} head slightly toward the lens."),
+ CU(id="cu_hands",title="🔍 Руки сверхкрупно (лица нет в кадре)",energy=["low","med","high"],risk="medium",start="macro hands",end="macro hands",
+    mouth="The face is out of frame for the whole shot: only {P} hands and wrists are visible, no lips and no lip-sync.",
+    body="[Shot 1, 0-{end}s] Extreme close-up of {C}'s hands and wrists only: the fingers move slowly through beams of light from {LOCN}, the light sliding over the skin and the knuckles; on the strong beats the fingers spread and press, then slowly curl into a loose fist. Exactly two hands with five fingers each. Extremely shallow depth of field, the camera follows the hands closely."),
+ CU(id="cu_pass",title="🔍 Проход камеры: плечо → шея → лицо",energy=["low","med"],risk="medium",start="macro shoulder",end="close face",sing_ok=True,
+    body="[Shot 1, 0-{b2}s] An extreme close-up glides slowly along {C}'s shoulder and the side of {P} neck, the texture of {P} clothes and skin catching the light of {LOCN}; the face is not yet in frame. [Shot 2, {b2}-{end}s] The camera keeps rising and settles on a close-up of {P} face{FACEREF}, forehead to chin, {P} eyes turning to the lens."),
+ CU(id="cu_eye_pull",title="🔍 От зрачка к лицу (отъезд)",energy=["low","med"],risk="medium",start="macro eye",end="close face",sing_ok=True,
+    body="[Shot 1, 0-{end}s] The shot opens on an extreme close-up of one of {C}'s eyes, the pupil in the centre of the frame reflecting the lights of {LOCN}. The camera pulls back slowly and continuously to a close-up of {P} whole face{FACEREF}, forehead to chin; it never goes wider than the top of the shoulders."),
+ CU(id="cu_cut3",title="🔍 Нарезка на долю: глаза → губы → рука → лицо",energy=["med","high"],risk="medium",start="macro eyes",end="close face",sing_ok=True,
+    body="[Shot 1, 0-{b1}s] Extreme close-up of {C}'s eyes{FACEREF}, the gaze locked on the lens. [Shot 2, {b1}-{b2}s] Hard cut on the beat to an extreme close-up of {P} lips. [Shot 3, {b2}-{b3}s] Hard cut on the beat to an extreme close-up of {P} hand moving through the light of {LOCN}. [Shot 4, {b3}-{end}s] Hard cut on the beat to a close-up of {P} whole face, forehead to chin, looking straight into the lens."),
+ CU(id="cu_breath",title="🔍 Тишина: глаза закрыты, вдох → взгляд",energy=["low"],risk="low",start="close face",end="close face",sing_ok=True,
+    body="[Shot 1, 0-{end}s] Close-up of {C}'s face{FACEREF}, forehead to chin, completely still in the frame. {Pc} eyes are closed and {S} breathes slowly; a faint flicker of light from {LOCN} crosses the face on the beats. In the last moments {P} eyes open slowly and look straight into the lens."),
+ CU(id="cu_turn",title="🔍 Затылок → поворот к камере",energy=["low","med"],risk="medium",start="close back",end="close face",sing_ok=True,
+    body="[Shot 1, 0-{b2}s] Close-up from behind {C}: the back of {P} head and {P} hair, the lights of {LOCN} glowing through the strands; the face is not visible. [Shot 2, {b2}-{end}s] {Sc} turns {P} head over the shoulder and {P} face{FACEREF} comes into a close-up, forehead to chin, eyes on the lens."),
+ CU(id="cu_low",title="🔍 Крупно снизу: взгляд сверху вниз",energy=["med","high"],risk="low",start="close low",end="close low",sing_ok=True,
+    body="[Shot 1, 0-{end}s] Close-up from slightly below {C}'s face{FACEREF}, the chin and the lips in the foreground, {P} eyes looking down into the lens with a calm, cold expression. The lights of {LOCN} glow behind {P} head as a soft halo. The camera rises very slowly toward eye level."),
+]
+CLOSEUP_NEG = "no wide shots, no full-body shots, the camera never shows the whole figure, no mirrored or duplicated faces, "
 for _t in TEMPLATES: _t.setdefault("vocal", False); _t.setdefault("min_singers", 0)
 TPL ={t["id"]: t for t in TEMPLATES}
 
@@ -304,6 +350,9 @@ def load_db():
             if not db["settings"].get("vocal_instr_added"):            # v4: добавить инструмент «Вокал» один раз (если удалите, не вернётся)
                 if not any(i.get("id") == "vocal" for i in db["instruments"]): db["instruments"].append(copy.deepcopy(next(i for i in INSTRUMENTS if i["id"] == "vocal")))
                 db["settings"]["vocal_instr_added"] = True
+            if not db["settings"].get("voice_instr_added"):            # 5.2: «Голос без микрофона» один раз (если удалите, не вернётся)
+                if not any(i.get("id") == "voice" for i in db["instruments"]): db["instruments"].append(copy.deepcopy(next(i for i in INSTRUMENTS if i["id"] == "voice")))
+                db["settings"]["voice_instr_added"] = True
             for p in db["projects"]: migrate_project(p)
             return db
         except Exception:
@@ -471,7 +520,7 @@ def slot_sings(project, song, slot):
 
 def singer_idx(ms): return [i for i, m in enumerate(ms) if m.get("sings")]
 
-def active_singers(project, slot, ms, vox, song=None):
+def _active_singers_basic(project, slot, ms, vox, song=None):
     """Кто поёт в клипе. slot['singer']: '' авто, 'none', 'all' или номер участника (1..6). Возвращает (индексы, весь клип?)."""
     sing = singer_idx(ms); ov = str(slot.get("singer") or "")
     if not sing or ov == "none": return [], False
@@ -489,6 +538,334 @@ def active_singers(project, slot, ms, vox, song=None):
             if not s.get("singer") and slot_vox(project, song, s)["active"]: k += 1
         return [sing[k % len(sing)]], False
     return sing[:1], False
+
+def sing_plan(project, slot, ms, vox, song=None):
+    """Как active_singers, плюс реплики (parts) в режиме «по тексту песни»: [{who, s, e, text, voice}] — кто поёт какую строку и когда
+    (секунды от начала клипа). parts = None, если режим другой или у песни нет размеченного текста."""
+    song = song or find("songs", project.get("song_id"))
+    if (project.get("vocal_mode") or "lead") != "lyrics": return _active_singers_basic(project, slot, ms, vox, song) + (None,)
+    sing = singer_idx(ms); ov = str(slot.get("singer") or "")
+    if not sing or ov == "none": return [], False, None
+    parts = slot_parts(project, song, slot, ms)
+    if parts is None: return _active_singers_basic(project, slot, ms, vox, song) + (None,)
+    parts = [p for p in parts if not p["backing"]]
+    if ov == "all": parts = [dict(p, who=list(sing)) for p in parts]; return sing, not parts, parts or None
+    if ov.isdigit():
+        i = int(ov) - 1; i = i if i in sing else sing[0]
+        parts = [dict(p, who=[i]) for p in parts]; return [i], not parts, parts or None
+    return sorted({i for p in parts for i in p["who"]}), False, parts
+
+def active_singers(project, slot, ms, vox, song=None):
+    return sing_plan(project, slot, ms, vox, song)[:2]
+
+# ----------------------------------------------------------------------------- текст песни с тегами (Suno): секции, голоса, время строк
+SECTION_WORDS = [("pre-chorus", "prechorus"), ("pre chorus", "prechorus"), ("prechorus", "prechorus"), ("post-chorus", "chorus"), ("chorus", "chorus"), ("refrain", "chorus"),
+                 ("hook", "chorus"), ("verse", "verse"), ("intro", "intro"), ("outro", "outro"), ("bridge", "bridge"), ("breakdown", "breakdown"), ("solo", "solo"),
+                 ("instrumental", "solo"), ("interlude", "solo"), ("drop", "breakdown"), ("build", "prechorus"), ("build-up", "prechorus"), ("buildup", "prechorus"),
+                 ("break", "breakdown"), ("end", "outro"), ("ending", "outro"), ("fade out", "outro"), ("fade", "outro"), ("spoken", "verse"), ("rap", "verse"),
+                 ("куплет", "verse"), ("припев", "chorus"), ("предприпев", "prechorus"), ("бридж", "bridge"), ("вступление", "intro"), ("интро", "intro"),
+                 ("аутро", "outro"), ("концовка", "outro"), ("проигрыш", "solo"), ("соло", "solo")]
+VOICE_WORDS = {"female": "female", "f": "female", "woman": "female", "girl": "female", "she": "female", "soprano": "female", "alto": "female", "женский": "female", "жен": "female", "она": "female",
+               "male": "male", "m": "male", "man": "male", "boy": "male", "he": "male", "tenor": "male", "baritone": "male", "мужской": "male", "муж": "male", "он": "male"}
+VOICE_ALL = {"both", "all", "duet", "together", "everyone", "tutti", "unison", "оба", "вместе", "дуэт", "все"}
+
+def section_kind(head):
+    h = re.sub(r"[\d#.]+", " ", head.lower()).strip()
+    for w, k in SECTION_WORDS:
+        if re.search(r"(?<!\w)" + re.escape(w) + r"(?!\w)", h): return k
+    return None
+
+def norm_voice(s):
+    """«Male and Female» -> 'female+male', «Both» -> 'both', «Nova» -> 'nova'. Пусто = голос не указан."""
+    v = re.sub(r"\s+", " ", (s or "").strip().lower())
+    v = re.sub(r"\b(lead|vocals?|voices?|singer|sings?)\b", " ", v).strip(" -:,.")
+    if not v: return ""
+    if v in VOICE_ALL: return "both"
+    labs = []
+    for x in re.split(r"\s*(?:\band\b|&|\+|/|,|\bwith\b|\bи\b)\s*", v):
+        x = x.strip(" -:,.()")
+        if not x: continue
+        if x in VOICE_ALL: return "both"
+        x = VOICE_WORDS.get(x, x)
+        if x not in labs: labs.append(x)
+    return "+".join(sorted(labs))
+
+def parse_lyrics(text):
+    """Текст из Suno: [Verse 1: Male], [Chorus], [Female], [Both] ... -> секции и строки с голосом. Строка целиком в скобках — бэк-вокал."""
+    secs, lines, voice = [], [], ""
+    for raw in (text or "").splitlines():
+        ln = raw.strip()
+        if not ln: continue
+        for t in re.findall(r"\[([^\]]*)\]", ln):
+            head, colon, rest = t.partition(":")
+            kind = section_kind(re.split(r"\s+[-–—]\s+|\(", head)[0])
+            if kind:
+                voice = norm_voice(rest) if colon else ""
+                secs.append({"name": re.split(r"\s+[-–—]\s+", head.strip())[0].strip() or head.strip(), "kind": kind, "voice": voice})
+            else: voice = norm_voice(t)
+        txt = re.sub(r"\[[^\]]*\]", "", ln).strip()
+        if not txt: continue
+        if not secs: secs.append({"name": "Verse", "kind": "verse", "voice": ""})
+        lines.append({"sec": len(secs) - 1, "voice": voice, "text": txt, "backing": bool(re.fullmatch(r"\(.*\)", txt))})
+    for j, sc in enumerate(secs): sc["lines"] = [i for i, l in enumerate(lines) if l["sec"] == j]
+    voices = []
+    for l in lines:
+        for v in (l["voice"].split("+") if l["voice"] and l["voice"] != "both" else []):
+            if v not in voices: voices.append(v)
+    return {"sections": secs, "lines": lines, "voices": voices}
+
+def _toks(s):
+    return [t for t in re.sub(r"[^\w]+", " ", (s or "").lower().replace("’", "").replace("'", "")).split() if t and t != "_"]
+
+def align_lines_words(lines, words):
+    """Время строк по словам Whisper: совпадающие слова (по порядку, с повторами припевов) + похожие слова, остальное — интерполяция."""
+    lt = [(i, t) for i, l in enumerate(lines) for t in _toks(l["text"])]
+    wt = [(float(w[0]), float(w[1]), t) for w in words for t in _toks(w[2])]
+    if not lt or not wt: return None
+    A, B = [t for _, t in lt], [t for *_, t in wt]; hit = [None] * len(lt)
+    for op, a0, a1, b0, b1 in difflib.SequenceMatcher(None, A, B, autojunk=False).get_opcodes():
+        if op == "equal":
+            for k in range(a1 - a0): hit[a0 + k] = b0 + k
+        elif op == "replace" and a1 - a0 == b1 - b0:              # Whisper ослышался: «Nova» -> «Noah»
+            for k in range(a1 - a0):
+                if difflib.SequenceMatcher(None, A[a0 + k], B[b0 + k]).ratio() >= 0.6: hit[a0 + k] = b0 + k
+    for i in range(len(lines)):                                  # строка «совпала» только короткими словами (if, i, the) — это чужие слова
+        ks = [k for k in range(len(lt)) if lt[k][0] == i]; hk = [k for k in ks if hit[k] is not None]
+        if hk and len(hk) < 0.5 * len(ks) and not any(len(A[k]) >= 4 for k in hk):
+            for k in hk: hit[k] = None
+    known = [k for k in range(len(lt)) if hit[k] is not None]
+    if not known: return None
+    ts = [wt[hit[k]][0] if hit[k] is not None else None for k in range(len(lt))]
+    te = [wt[hit[k]][1] if hit[k] is not None else None for k in range(len(lt))]
+    RATE = 0.4; k = 0
+    while k < len(lt):                                           # пропуски: между соседями или прилипая к соседу своей секции
+        if ts[k] is not None: k += 1; continue
+        j = k
+        while j < len(lt) and ts[j] is None: j += 1
+        n = j - k; L = k - 1 if k > 0 else None; R = j if j < len(lt) else None
+        if L is not None and R is not None and ts[R] - te[L] <= n * RATE * 2.5:
+            step = (ts[R] - te[L]) / (n + 1)
+            for q in range(n): ts[k + q] = te[L] + step * (q + 0.5); te[k + q] = ts[k + q] + step * 0.9
+        else:
+            sec = lambda x: lines[lt[x][0]]["sec"]
+            after = L is not None and (R is None or sec(L) == sec(k))
+            for q in range(n):
+                ts[k + q] = (te[L] + RATE * q + 0.05) if after else (ts[R] - RATE * (n - q))
+                te[k + q] = ts[k + q] + RATE * 0.9
+        k = j
+    out = []
+    for i, l in enumerate(lines):
+        ks = [k for k in range(len(lt)) if lt[k][0] == i]
+        if not ks: out.append(None); continue
+        hk = [k for k in ks if hit[k] is not None]
+        if hk:                                                    # совпавшие слова далеко от остальных слов строки — чужие (повтор слова рядом)
+            med = sorted(ts[k] for k in hk)[len(hk) // 2]; tol = max(2.5, 0.6 * len(ks))
+            hk = [k for k in hk if abs(ts[k] - med) <= tol] or hk
+            k0, k1 = hk[0], hk[-1]; rate = min(max((ts[k1] - ts[k0]) / (k1 - k0), 0.15), 1.0) if k1 > k0 else RATE
+            t0, t1 = ts[k0] - (k0 - ks[0]) * rate, te[k1] + (ks[-1] - k1) * rate   # пропущенные слова в начале/конце строки
+        else: t0, t1 = min(ts[k] for k in ks), max(te[k] for k in ks)
+        out.append({"t0": round(max(t0, 0.0), 2), "t1": round(max(t1, t0 + 0.3), 2), "src": "whisper" if hk else "interp", "match": round(len(hk) / len(ks), 2)})
+    for i, o in enumerate(out):                                  # строки без слов (одни знаки): рядом с соседом
+        if o is None:
+            prev = next((out[x] for x in range(i - 1, -1, -1) if out[x]), None)
+            t = prev["t1"] if prev else 0.0; out[i] = {"t0": t, "t1": t + 1.0, "src": "interp", "match": 0.0}
+    return out, sum(1 for h in hit if h is not None) / len(hit)
+
+def _syll(s): return max(1, len(re.findall(r"[aeiouyаеёиоуыэюяіїє]+", s.lower())))
+def vocal_units(a, lo=0.0, hi=1e9):
+    """Доли, в которых звучит вокал (по вокальной дорожке), в окне [lo, hi]: список времён начала доли."""
+    vb = a.get("vocal_beats") or []; P, t0 = a["period"], a["t_first"]
+    return [t0 + k * P for k, b in enumerate(vb) if b and t0 + k * P >= lo - 1e-6 and t0 + (k + 1) * P <= hi + 1e-6]
+
+def fit_units(u, lines, P):
+    """(вес границы: начало секции x2, после пустой секции — соло, проигрыш — x4)"""
+    """Строки по порядку -> отрезки из долей с вокалом (динамическое программирование). Длина строки близка к ожидаемой
+    (строки песни обычно равны по тактам, слоги — поправка); границы охотнее ставятся на паузы в голосе."""
+    n, M = len(lines), len(u)
+    if M < n: return [[u[min(i * M // n, M - 1)], u[min(i * M // n, M - 1)] + P] for i in range(n)] if M else None
+    syl = [_syll(l["text"]) for l in lines]; tot = M * P; rate = tot / float(sum(syl))
+    ex = [max(0.7 * tot / n + 0.3 * syl[i] * rate, P) for i in range(n)]
+    gap = [0.0] + [max(u[k] - u[k - 1] - P, 0.0) for k in range(1, M)]
+    br = [(-0.6 * min(g, 4.0) if g > 1e-6 else 0.2) for g in gap]; br[0] = 0.0     # награда за границу на паузе, штраф за разрез легато
+    wl = [1.0] * n                                               # граница секции весит больше, после соло/проигрыша — ещё больше
+    for i in range(1, n):
+        d = lines[i].get("sec", 0) - lines[i - 1].get("sec", 0)
+        wl[i] = 4.0 if d > 1 else (2.0 if d == 1 else 1.0)
+    gs = [0.0]
+    for g in gap: gs.append(gs[-1] + min(g, 4.0))
+    INF = float("inf"); f = [[INF] * (M + 1) for _ in range(n + 1)]; back = [[0] * (M + 1) for _ in range(n + 1)]; f[0][0] = 0.0
+    SKIP = 0.6 * P                                               # доля вокала вне строк (подпевки, ad-lib в проигрыше) — за плату
+    skip = [[False] * (M + 1) for _ in range(n + 1)]
+    for b in range(1, M + 1): f[0][b] = f[0][b - 1] + SKIP; skip[0][b] = True
+    for i in range(1, n + 1):
+        e = ex[i - 1]; lo_len = max(1, int(0.25 * e / P)); hi_len = max(lo_len + 1, int(3.0 * e / P) + 1)
+        for b in range(i, M - (n - i) + 1):
+            best, arg = INF, 0
+            for a_ in range(max(i - 1, b - hi_len), b - lo_len + 1 if b - lo_len + 1 > i - 1 else i):
+                if a_ < i - 1 or f[i - 1][a_] == INF: continue
+                d = (b - a_) * P; inner = gs[b] - gs[a_ + 1]
+                c = f[i - 1][a_] + 2.5 * ((d - e) / e) ** 2 + wl[i - 1] * br[a_] + 0.4 * inner
+                if c < best: best, arg = c, a_
+            if best == INF:                                      # окно длины не подошло: любая длина
+                for a_ in range(i - 1, b):
+                    if f[i - 1][a_] == INF: continue
+                    d = (b - a_) * P; c = f[i - 1][a_] + 2.5 * ((d - e) / e) ** 2 + wl[i - 1] * br[a_] + 0.4 * (gs[b] - gs[a_ + 1])
+                    if c < best: best, arg = c, a_
+            f[i][b], back[i][b] = best, arg
+            if b > i and f[i][b - 1] + SKIP < f[i][b]: f[i][b] = f[i][b - 1] + SKIP; skip[i][b] = True
+    out = []; b = M; i = n
+    while i > 0:
+        if skip[i][b]: b -= 1; continue
+        a_ = back[i][b]; out.append([u[a_], u[b - 1] + P]); b = a_; i -= 1
+    return out[::-1]
+
+def align_lines_vocal(lines, a):
+    """Без Whisper: строки по порядку раскладываются по долям, где звучит вокал (по вокальной дорожке). Паузы (соло, проигрыши)
+    сохраняются. Это примерная разметка: проверьте и поправьте начало строк вручную, если надо."""
+    if not lines or not a.get("vocal_beats"): return None
+    res = fit_units(vocal_units(a), lines, a["period"])
+    if not res: return None
+    return [{"t0": round(s, 2), "t1": round(e, 2), "src": "vocal", "match": 0.0} for s, e in res], 0.0
+
+def refine_gaps_with_vocal(stc, a):
+    """После Whisper: строки, где не совпало ни одного слова, ставим на фразы вокала в паузе между соседними строками."""
+    L = stc["lines"]; i = 0
+    while i < len(L):
+        if L[i]["src"] != "interp": i += 1; continue
+        j = i
+        while j < len(L) and L[j]["src"] == "interp": j += 1
+        lo = L[i - 1]["t1"] + 0.05 if i > 0 else 0.0; hi = L[j]["t0"] - 0.05 if j < len(L) else a.get("duration", 1e9)
+        res = fit_units(vocal_units(a, lo, hi), L[i:j], a["period"])
+        if res:
+            for l, (s, e) in zip(L[i:j], res): l.update(t0=round(s, 2), t1=round(e, 2), src="vocal")
+        i = j
+
+def structure_timing(stc, a, duration):
+    """Секции по времени: начало = первая строка (с привязкой к такту), секции без строк (соло, интро) — в паузах между ними."""
+    secs, lines = stc["sections"], stc["lines"]; bar, tf = a["bar"], a["t_first"]
+    snap = lambda t: max(0.0, tf + math.floor((t - tf + 0.15 * bar) / bar) * bar) if t > tf else 0.0      # к такту, в котором начинается строка
+    snap_up = lambda t: max(0.0, tf + math.ceil((t - tf - 0.25 * bar) / bar) * bar)                       # к первому такту после конца строк
+    starts = [None] * len(secs)
+    for j, sc in enumerate(secs):
+        tl = [lines[i]["t0"] for i in sc["lines"] if lines[i].get("t0") is not None]
+        if tl: starts[j] = snap(min(tl))
+    j = 0
+    while j < len(secs):                                         # пустые секции делят паузу между соседями поровну
+        if starts[j] is not None: j += 1; continue
+        k = j
+        while k < len(secs) and starts[k] is None: k += 1
+        prev_end = max([lines[i]["t1"] for i in secs[j - 1]["lines"]] or [starts[j - 1] or 0.0]) if j > 0 else 0.0
+        nxt = starts[k] if k < len(secs) else duration
+        a0 = 0.0 if j == 0 else snap_up(prev_end); a0 = min(a0, nxt)
+        for q in range(k - j): starts[j + q] = round(a0 + (nxt - a0) * q / (k - j), 3)
+        j = k
+    starts[0] = 0.0                                              # песня целиком покрыта секциями
+    for j in range(1, len(starts)): starts[j] = max(starts[j], starts[j - 1])
+    for j, sc in enumerate(secs):
+        sc["t0"] = round(starts[j], 3); sc["t1"] = round(starts[j + 1] if j + 1 < len(secs) else duration, 3)
+
+def build_structure(song, method="auto"):
+    """Разбор текста + время строк. method: auto (Whisper-слова, если есть, иначе вокал), whisper, vocal."""
+    stc = parse_lyrics(song.get("lyrics_text"))
+    a = song.get("analysis") or {}; stc.update({"timed": False, "method": "none", "match": 0.0, "when": now()})
+    if not stc["lines"] or not a: return stc
+    res = None
+    if method in ("auto", "whisper") and song.get("words"): res = align_lines_words(stc["lines"], song["words"]); stc["method"] = "whisper"
+    if res is None and method in ("auto", "vocal"): res = align_lines_vocal(stc["lines"], a); stc["method"] = "vocal"
+    if res is None: stc["method"] = "none"; return stc
+    tm, stc["match"] = res[0], round(res[1], 2)
+    for l, t in zip(stc["lines"], tm): l.update(t)
+    if stc["method"] == "whisper" and a.get("vocal_beats"): refine_gaps_with_vocal(stc, a)
+    for k, t0 in (song.get("lyrics_fix") or {}).items():          # ручные правки начала строк
+        k = int(k)
+        if 0 <= k < len(stc["lines"]):
+            l = stc["lines"][k]; d = max(l["t1"] - l["t0"], 0.6); l["t0"] = round(float(t0), 2); l["t1"] = round(float(t0) + d, 2); l["src"] = "manual"
+    for i in range(len(stc["lines"]) - 1):                        # строка не заходит на следующую
+        l, n = stc["lines"][i], stc["lines"][i + 1]
+        if l["t1"] > n["t0"] and n["t0"] > l["t0"]: l["t1"] = round(n["t0"] - 0.05, 2)
+    structure_timing(stc, a, a.get("duration") or stc["lines"][-1]["t1"] + 5)
+    stc["timed"] = True
+    return stc
+
+def song_structure(song):
+    stc = (song or {}).get("structure")
+    return stc if stc and stc.get("timed") else None
+
+def default_voice_map(project, ms, voices):
+    """Голос из текста -> участник (1..6). Имя персонажа = метка; female/male — по местоимению солиста (she/he) по порядку."""
+    sing = singer_idx(ms); out = {}; used = set()
+    for v in voices:
+        i = next((i for i in sing if ms[i]["char"]["name"].strip().lower() == v), None)
+        if i is not None: out[v] = str(i + 1); used.add(i)
+    for v, pr in (("female", "she"), ("male", "he")):
+        if v in voices and v not in out:
+            i = next((i for i in sing if i not in used and ms[i]["char"].get("pron", "she") == pr), None)
+            if i is not None: out[v] = str(i + 1); used.add(i)
+    for v in voices:                                              # остальные метки — оставшимся солистам по порядку
+        if v not in out:
+            i = next((i for i in sing if i not in used), None)
+            if i is not None: out[v] = str(i + 1); used.add(i)
+    return out
+
+def voice_map(project, ms, song):
+    stc = song_structure(song); voices = stc["voices"] if stc else []
+    vm = default_voice_map(project, ms, voices)
+    for k, v in (project.get("voice_map") or {}).items():
+        if k in voices and (v == "-" or (str(v).isdigit() and int(v) - 1 in singer_idx(ms))): vm[k] = str(v)
+    return vm
+
+def voice_members(voice, vm, sing):
+    if not voice: return None
+    mapped = [int(v) - 1 for v in vm.values() if str(v).isdigit()]
+    if voice == "both": return sorted(set(mapped)) or list(sing)
+    out = sorted({int(vm[v]) - 1 for v in voice.split("+") if str(vm.get(v, "")).isdigit()})
+    if not out and all(vm.get(v) == "-" for v in voice.split("+")): return []
+    return out or None
+
+def slot_lines(project, song, slot):
+    """Строки текста, звучащие в клипе (секунды от начала клипа). None — у песни нет размеченного текста."""
+    stc = song_structure(song)
+    if not stc: return None
+    clip = clip_info(project, song)["seconds"]; s0 = slot["start"]; s1 = s0 + clip; out = []
+    for i, l in enumerate(stc["lines"]):
+        a, b = max(l["t0"], s0), min(l["t1"], s1)
+        if b - a >= min(0.5, 0.4 * max(l["t1"] - l["t0"], 0.1)):
+            out.append({"i": i, "voice": l["voice"], "text": l["text"], "backing": bool(l.get("backing")), "s": round(a - s0, 2), "e": round(b - s0, 2)})
+    return out
+
+def slot_parts(project, song, slot, ms):
+    lines = slot_lines(project, song, slot)
+    if lines is None: return None
+    sing = singer_idx(ms); vm = voice_map(project, ms, song); out = []
+    for l in lines:
+        who = voice_members(l["voice"], vm, sing)
+        out.append(dict(l, who=sing[:1] if who is None else who))
+    return [p for p in out if p["who"] or p["backing"]]
+
+def slot_section(project, song, slot):
+    """(ключ, секция) с наибольшим перекрытием клипа. Секции — из текста песни или, без него, части по энергии."""
+    secs = song_sections(project, song)
+    if not secs: return None, None
+    clip = clip_info(project, song)["seconds"]; s0, s1 = slot["start"], slot["start"] + clip
+    best = max(secs, key=lambda x: (min(x["t1"], s1) - max(x["t0"], s0), -x["t0"]))
+    return best["key"], best
+
+def song_sections(project, song):
+    stc = song_structure(song)
+    if stc:
+        return [{"key": str(j), "name": sc["name"], "kind": sc["kind"], "t0": sc["t0"], "t1": sc["t1"], "voice": sc.get("voice", ""),
+                 "lines": [{"text": stc["lines"][i]["text"], "voice": stc["lines"][i]["voice"]} for i in sc["lines"]]} for j, sc in enumerate(stc["sections"])]
+    a = (song or {}).get("analysis")
+    if not a: return []
+    bars = int(project.get("bars") or 4); E = a["energy"]; n = len(E) // bars; out = []
+    lvl = lambda m: "low" if m < 4 else ("high" if m >= 6.5 else "med")
+    for k in range(n):
+        c = lvl(sum(E[k * bars:(k + 1) * bars]) / bars); t0 = a["t_first"] + k * bars * a["bar"]
+        if out and out[-1]["_c"] == c: out[-1]["t1"] = round(t0 + bars * a["bar"], 3); continue
+        out.append({"_c": c, "t0": round(t0 if out else 0.0, 3), "t1": round(t0 + bars * a["bar"], 3)})
+    if out: out[-1]["t1"] = a["duration"]
+    word = {"low": "quiet", "med": "medium", "high": "loud"}; kind = {"low": "verse", "med": "verse", "high": "chorus"}
+    return [{"key": f"e{j}", "name": f"Part {j + 1} ({word[x['_c']]})", "kind": kind[x["_c"]], "t0": x["t0"], "t1": x["t1"], "voice": "", "lines": []} for j, x in enumerate(out)]
 
 # ----------------------------------------------------------------------------- план
 def build_slots(song, bars_per_clip=4):
@@ -514,16 +891,27 @@ def members(project):
     out = []
     for m in project.get("cast", []):
         ch = find("characters", m.get("char_id")); ins = find("instruments", m.get("instr_id"))
-        if ch and ins: out.append({"char": ch, "instr": ins, "sings": bool(m.get("sings") or ins.get("vocal"))})
+        if ch and ins: out.append({"char": cast_look(ch, m), "instr": ins, "sings": bool(m.get("sings") or ins.get("vocal"))})
     return out
 
-def build_refs(project):
-    """Порядок картинок = нумерация <Picture n>: основные картинки участников, затем лица/фулл-боди, затем сцена."""
+def cast_look(ch, m):
+    """5.2: образ участника для этого проекта — своя основная картинка (наряд, свет) и/или описание. Лицо (img_face) остаётся из карточки
+    персонажа, поэтому он узнаваем во всех клипах. Карточка в библиотеке не меняется (возвращается копия)."""
+    img, desc = (m.get("look_img") or "").strip(), (m.get("look_desc") or "").strip()
+    if not (img or desc): return ch
+    ch = dict(ch)
+    if img: ch["img_main"] = img
+    if desc: ch["desc"] = desc
+    return ch
+
+def build_refs(project, scene_id=None):
+    """Порядок картинок = нумерация <Picture n>: основные картинки участников, затем лица/фулл-боди, затем сцена
+    (сцена клипа: у сюжетных кадров — своя, из раскадровки)."""
     ms = members(project); refs = []
     for i, m in enumerate(ms): refs.append({"role": "main", "member": i, "kind": "chars", "file": m["char"].get("img_main", ""), "label": m["char"]["name"] + tx(" (основной)")})
     for i, m in enumerate(ms):
         if m["char"].get("img_face"): refs.append({"role": "face", "member": i, "kind": "chars", "file": m["char"]["img_face"], "label": m["char"]["name"] + tx(" (лицо/фулл-боди)")})
-    sc = find("scenes", project.get("scene_id"))
+    sc = find("scenes", scene_id or project.get("scene_id"))
     if sc and sc.get("img"): refs.append({"role": "scene", "member": None, "kind": "scenes", "file": sc["img"], "label": tx("сцена: ") + sc["name"]})
     for n, r in enumerate(refs, 1): r["n"] = n
     return refs
@@ -542,18 +930,39 @@ def auto_pick(slots, project, seed, avoid=6):
     song = find("songs", project.get("song_id")); project = dict(project, slots=slots)
     for s in slots:
         s["focus"] = (s["n"] - 1) % N + 1 if N else 1
-        vox = slot_vox(project, song, s); sing, _ = active_singers(project, s, ms, vox, song)
+        vox = slot_vox(project, song, s); sing, _, parts = sing_plan(project, s, ms, vox, song)
+        if project.get("closeup_only") and ms:                     # 5.2: только крупные планы (лицо, глаза, губы, руки)
+            if sing: s["focus"] = sing[0] + 1
+            fc = ms[s["focus"] - 1]["char"]
+            cu = [t for t in TEMPLATES if t.get("closeup") and all(fc.get(r) for r in t["requires"])]
+            if sing:                                               # поют: в основном планы с ртом в кадре, иногда глаза/руки (голос за кадром)
+                pool = [t for t in cu if t["sing_ok"]] if rnd.random() < 0.8 else [t for t in cu if not t["sing_ok"]]
+            else: pool = cu
+            ev = s["event"] or ""
+            if ev.startswith("drop"): pool = [t for t in cu if t["id"] in ("cu_cut3", "cu_headlock")] or pool
+            pool = pool or cu
+            c = [t for t in pool if s["cls"] in t["energy"]] or pool
+            fresh = [t for t in c if t["id"] not in used[-3:]] or c
+            nodup = [t for t in fresh if t["start"] != prev_end] or fresh
+            pick = rnd.choice(nodup); s["template"] = pick["id"]; used.append(pick["id"]); prev_end = pick["end"]; continue
         if sing:                                                    # вокальный клип: фокус на солиста, шаблоны с пением
             s["focus"] = sing[0] + 1
             pool = [t for t in allowed_templates(project, ms[sing[0]]["char"]) if t.get("vocal")]
+            turns = len({tuple(p["who"]) for p in (parts or []) if len(p["who"]) == 1}) >= 2      # солисты поют по очереди (по тексту песни)
+            lines_pool = [t for t in pool if t["id"] in ("gv_lines", "gv_call")]
+            pool = [t for t in pool if t["id"] not in ("gv_lines", "gv_call")]
+            if turns and lines_pool:
+                r = rnd.random()
+                if r < 0.55: pool = [t for t in lines_pool if t["id"] == "gv_lines"] or lines_pool
+                elif r < 0.8: pool = [t for t in lines_pool if t["id"] == "gv_call"] or lines_pool
             if len(sing) < 2: pool = [t for t in pool if t["id"] != "gv_duet"]
-            elif any(t["id"] == "gv_duet" for t in pool) and rnd.random() < 0.5: pool = [t for t in pool if t["id"] == "gv_duet"]
+            elif any(t["id"] == "gv_duet" for t in pool) and not turns and rnd.random() < 0.5: pool = [t for t in pool if t["id"] == "gv_duet"]
             c = [t for t in pool if s["cls"] in t["energy"]] or pool
             fresh = [t for t in c if t["id"] not in used[-3:]] or c
             nodup = [t for t in fresh if t["start"] != prev_end] or fresh
             if nodup:
                 pick = rnd.choice(nodup); s["template"] = pick["id"]; used.append(pick["id"]); prev_end = pick["end"]; continue
-        pool = [t for t in allowed_templates(project, ms[s["focus"] - 1]["char"] if ms else {}) if not t.get("vocal")]
+        pool = [t for t in allowed_templates(project, ms[s["focus"] - 1]["char"] if ms else {}) if not t.get("vocal") and t["mode"] != "story" and not t.get("closeup")]
         ev = s["event"]
         c = [t for t in pool if t["event"] == ev] if ev else []
         if not c: c = [t for t in pool if t["event"] is None and s["cls"] in t["energy"]]
@@ -592,7 +1001,9 @@ def member_tokens(m, face_n):
     for k in ("PLAYS", "HOLD", "LOOKDOWN", "RH_CLOSE", "LH_CLOSE", "FEAT_CLOSE", "FEAT_FLOW", "FLOW"): t[k] = expand(t[k], t)
     t["TECH"] = expand(ins["technique"], t); t["DESC"] = ch["desc"]; t["IDESC"] = ins["desc"]; t["NEG"] = ins.get("negatives", "")
     if m.get("sings"):                                              # солист: как он поёт (с микрофоном в руке или у стойки)
-        if ins.get("vocal"):
+        if ins.get("nomic"):                                        # 5.2: голос без микрофона — просто поёт, руки свободны
+            t["SINGS"] = "sings"; t["PLAYS_SING"] = "sings"; t["MICFACE"] = ""
+        elif ins.get("vocal"):
             t["SINGS"] = expand("sings into the handheld microphone held in {P} right hand", t); t["PLAYS_SING"] = "sings into the handheld microphone"
             t["MICFACE"] = expand(", the handheld microphone just below {P} chin", t)
         else:
@@ -612,15 +1023,16 @@ def compose(project, slot):
     if slot.get("override"): return slot["override"]
     ms = members(project); song = find("songs", project.get("song_id")); scene = find("scenes", project.get("scene_id")); tpl = TPL.get(slot.get("template"))
     if not (ms and song and song.get("analysis") and scene and tpl): return ""
+    if tpl["mode"] == "story": return compose_story(project, slot, ms, song, tpl)
     N = len(ms); st = DB["settings"]; refs = build_refs(project)
     main_n = {r["member"]: r["n"] for r in refs if r["role"] == "main"}; face_n = {r["member"]: r["n"] for r in refs if r["role"] == "face"}
     scene_n = next((r["n"] for r in refs if r["role"] == "scene"), None); ref = f"<Picture {scene_n}>" if scene_n else ""
     focus = min(max(int(slot.get("focus") or 1), 1), N) - 1
-    vox = slot_vox(project, song, slot); sing, whole = active_singers(project, slot, ms, vox, song)
+    vox = slot_vox(project, song, slot); sing, whole, lparts = sing_plan(project, slot, ms, vox, song)
     if tpl.get("vocal") and not sing and singer_idx(ms) and str(slot.get("singer") or "") != "none":          # вокальный шаблон выбран вручную, а вокал не найден: поёт весь клип
-        si = singer_idx(ms); sing, whole = ([focus] if focus in si else si[:1]), True
+        si = singer_idx(ms); sing, whole, lparts = ([focus] if focus in si else si[:1]), True, None
     group_shot = tpl.get("members", (1, 1))[1] > 1
-    if tpl.get("vocal") and not group_shot and sing and focus not in sing: focus = sing[0]
+    if (tpl.get("vocal") or tpl.get("sing_ok")) and not group_shot and sing and focus not in sing: focus = sing[0]
     MT = [member_tokens(dict(m), face_n.get(i)) for i, m in enumerate(ms)]
     for i in sing: MT[i]["PLAYS"] = MT[i]["PLAYS_SING"]
     bar = song["analysis"]["bar"]; clip = clip_info(project, song)["seconds"]; beat = bar / 4
@@ -640,6 +1052,7 @@ def compose(project, slot):
                 "OTHERS_PLAY": join_names([f'{t["C"]} {t["PLAYS"]}' for i, t in enumerate(MT) if i != vi]),
                 "REST_BEHIND": (" Behind them, " + join_names([f'{t["C"]} {t["PLAYS"]}' for t in rest]) + ".") if rest else ""})
     if tpl.get("vocal") and group_shot: tok["OTHERS"] = join_names([t["C"] for i, t in enumerate(MT) if i != vi])
+    if "{LINE_SHOTS}" in tpl["body"]: tok["LINE_SHOTS"] = line_shots(MT, sing, lparts, clip, snap, tok)
     body = expand(tpl["body"], tok); style = project.get("style") or st["style"]
     loc_lock = f"Lock the location{' to ' + ref if ref else ''}: keep the same set, lights and layout of the place; the camera may move anywhere within it. Lock the style: {style}. "
     if tpl["mode"] != "env":   # крупные планы: фон за лицом — всегда сцена, а не серый фон с референсов
@@ -657,33 +1070,49 @@ def compose(project, slot):
         head += (f" Use {ref} as the exact location anchor: {scene['desc']}." if ref else f" The location: {scene['desc']}.")
         if N > 1: head += " Every member keeps their own identity and plays only their own instrument; instruments and faces are never swapped."
         head += " Use <Audio 1> as the exact performance timeline."
-        in_frame = list(range(N)) if group_shot else [focus]
+        by_lines = "{LINE_SHOTS}" in tpl["body"] and bool(sing)          # дуэт по репликам: в кадре только поющие, по очереди
+        in_frame = sorted(sing) if by_lines else (list(range(N)) if group_shot else [focus])
         singing = [i for i in sing if i in in_frame]
         if singing:
-            lips = vocal_lips(MT, singing, [i for i in in_frame if i not in singing], vox, whole, clip, slot.get("lyrics"), project)
+            lips = vocal_lips(MT, singing, [i for i in in_frame if i not in singing], vox, whole, clip, slot.get("lyrics"), project, lparts)
             body = body.replace("closed-lip ", "").replace(", lips not forming words", "")
         else:
             lips = f"{MT[focus]['Pc']} lips stay closed for every frame, no singing." if N == 1 else "Everyone's lips stay closed for every frame, no singing."
+        if tpl.get("mouth"): lips = expand(tpl["mouth"], MT[focus])       # 5.2: рта нет в кадре (глаза, руки) — липсинк не нужен
         parts = [head]
         if tpl["mode"] in ("hands", "sing"):
             if N == 1 or not group_shot: parts.append(MT[focus]["TECH"])
+            elif by_lines: parts.append("Playing technique (always, per musician): " + " ".join((lambda x: x[:1].upper() + x[1:])(MT[i]["TECH"].replace("Playing technique (always): ", "")) for i in in_frame))
             else: parts.append("Playing technique (always, per musician): " + " ".join((lambda x: x[:1].upper() + x[1:])(t["TECH"].replace("Playing technique (always): ", "")) for t in MT))
         if N > 1 and not group_shot: parts.append(f"Only {MT[focus]['C']} is in frame; {join_names(others)} {'is' if len(others) == 1 else 'are'} off-screen.")
+        if by_lines and len(in_frame) < N:
+            off = [MT[i]["C"] for i in range(N) if i not in in_frame]
+            parts.append(f"Only {join_names([MT[i]['C'] for i in in_frame])} appear in this clip, in the shots described below; {join_names(off)} {'is' if len(off) == 1 else 'are'} off-screen.")
         parts += [lips, body]
         negs = []
-        for t in (MT if group_shot else [MT[focus]]):
+        for t in ([MT[i] for i in in_frame] if by_lines else (MT if group_shot else [MT[focus]])):
             for x in [n.strip() for n in t["NEG"].split(",") if n.strip()]:
                 if x not in negs: negs.append(x)
-        extra_neg = "no extra band members, no missing band members, no swapped instruments, " if group_shot and N > 1 else ""
+        extra_neg = "no extra band members, no missing band members, no swapped instruments, " if group_shot and N > 1 and not by_lines else ("no swapped instruments, " if by_lines else "")
         if singing and N > 1: extra_neg += "no singing by the other members, "
+        if tpl.get("closeup") or project.get("closeup_only"): extra_neg = CLOSEUP_NEG + extra_neg
         parts.append(loc_lock + f"No extra characters, no extra hands, no extra fingers, no instrument morphing, {extra_neg}{', '.join(negs) + ', ' if negs else ''}no text, no logos, no environmental morphing.")
     if (slot.get("direction") or "").strip():          # режиссёрская заметка клипа: перед строкой Lock
         parts.insert(len(parts) - 1, "Director's notes for this clip (follow them exactly): " + slot["direction"].strip())
     if project.get("extra"): parts.append(project["extra"])
     return expand("\n".join(parts), tok)
 
-def vocal_lips(MT, singing, silent, vox, whole, clip, lyrics, project):
-    """Липсинк солиста(ов): кто поёт, в какие секунды клипа, рот закрыт в паузах и у остальных."""
+def merge_iv(iv, gap=0.3):
+    out = []
+    for a, b in sorted(iv):
+        if out and a - out[-1][1] <= gap: out[-1][1] = max(out[-1][1], b)
+        else: out.append([a, b])
+    return out
+
+def vocal_lips(MT, singing, silent, vox, whole, clip, lyrics, project, parts=None):
+    """Липсинк солиста(ов): кто поёт, в какие секунды клипа, рот закрыт в паузах и у остальных.
+    parts (режим «по тексту песни»): у каждого солиста свои секунды, чужой голос за кадром — рот закрыт."""
+    if parts: return vocal_lips_parts(MT, singing, silent, clip, lyrics, parts)
     nm = join_names([MT[i]["C"] for i in singing]); one = len(singing) == 1
     pos = MT[singing[0]]["P"] if one else "their"; sub = MT[singing[0]]["S"] if one else "they"
     iv = vox["intervals"]; covered = sum(e - s for s, e in iv)
@@ -700,6 +1129,294 @@ def vocal_lips(MT, singing, silent, vox, whole, clip, lyrics, project):
         sn = [MT[i]["C"] for i in silent]
         out += f" {join_names(sn)} {'does' if len(sn) == 1 else 'do'} not sing: {'their' if len(sn) > 1 else MT[silent[0]]['P']} lips stay closed for every frame."
     return out
+
+def vocal_lips_parts(MT, singing, silent, clip, lyrics, parts):
+    per = {i: merge_iv([[p["s"], p["e"]] for p in parts if i in p["who"]]) for i in singing}
+    now = [i for i in singing if per[i]]
+    off = merge_iv([[p["s"], p["e"]] for p in parts if not any(i in singing for i in p["who"])])
+    names = lambda ix: join_names([MT[i]["C"] for i in ix])
+    if not now:
+        out = f"{names(singing)} {'does' if len(singing) == 1 else 'do'} not sing in this clip: {'their' if len(singing) > 1 else MT[singing[0]]['P']} lips stay closed for every frame."
+        if off: out += f" The voice heard in <Audio 1> at {sing_ranges(off)} belongs to someone off-screen."
+    else:
+        one = len(now) == 1; m = MT[now[0]]
+        sync = ("the mouth opens and closes exactly with every sung syllable, the lips and jaw shape each vowel, a breath is taken in the short pauses, "
+                "and the face shows the emotion of the singing.")
+        if one:
+            iv = per[now[0]]; cov = sum(b - a for a, b in iv)
+            if cov >= 0.9 * clip and not off: out = f"The vocal in <Audio 1> is {m['C']}'s voice for the whole clip. {m['C']} sings the exact supplied vocal of <Audio 1> with precise, natural lip synchronization: {sync}"
+            else:
+                out = (f"{m['C']}'s voice in <Audio 1> is heard only at {sing_ranges(iv)}. During these moments {m['C']} sings the exact supplied vocal with precise, "
+                       f"natural lip synchronization: {sync} At every other moment {m['P']} lips stay completely closed and {m['S']} only moves with the music.")
+        else:
+            both = merge_iv([[max(a, c), min(b, d)] for x in now for y in now if x < y for a, b in per[x] for c, d in per[y] if min(b, d) - max(a, c) > 0.2])
+            out = ("The vocals in <Audio 1> are sung in turns: " + "; ".join(f"{MT[i]['C']} sings at {sing_ranges(per[i])}" for i in now) + "."
+                   + (f" They sing together at {sing_ranges(both)}." if both else "")
+                   + f" Each singer sings only at their own moments, following the exact supplied vocal with precise, natural lip synchronization: {sync}"
+                   " At every other moment each singer's lips stay completely closed and they only move with the music, listening to the other.")
+        if off: whose = names(now) + ("'s" if one else ""); out += f" The voice heard at {sing_ranges(off)} belongs to someone off-screen: {whose} lips stay closed then."
+    if (lyrics or "").strip(): out += ' The sung words are: "' + lyrics.strip().replace('"', "'") + '".'
+    else:
+        said = []
+        for p in parts:
+            w = [i for i in p["who"] if i in now]
+            if not w or p["backing"]: continue
+            if said and said[-1][0] == w: said[-1][1].append(p["text"].replace('"', "'"))
+            else: said.append([w, [p["text"].replace('"', "'")]])
+        if said: out += " The sung words, in order: " + "; ".join(f'{names(w)}{" together" if len(w) > 1 else ""}: "' + " / ".join(t) + '"' for w, t in said) + "."
+    silent = [i for i in silent] + [i for i in singing if i not in now and now]
+    if silent:
+        sn = [MT[i]["C"] for i in silent]
+        out += f" {join_names(sn)} {'does' if len(sn) == 1 else 'do'} not sing: {'their' if len(sn) > 1 else MT[silent[0]]['P']} lips stay closed for every frame."
+    return out
+
+def line_shots(MT, sing, parts, clip, snap, tok):
+    """Шаблон «дуэт по репликам»: кадр меняется вместе с поющим (по времени строк), до 4 планов."""
+    segs = []
+    for p in sorted([p for p in (parts or []) if not p["backing"]], key=lambda p: p["s"]):
+        w = tuple(sorted(p["who"]))
+        if not w: continue
+        if segs and segs[-1][0] == w: segs[-1][2] = max(segs[-1][2], p["e"])
+        else: segs.append([w, p["s"], p["e"]])
+    if len(segs) < 2:
+        return expand(TPL["gv_call"]["body"], tok)
+    def merge(k, into):
+        a, b = segs[min(k, into)], segs[max(k, into)]
+        a[0] = tuple(sorted(set(a[0]) | set(b[0]))) if a[0] != b[0] else a[0]; a[2] = max(a[2], b[2]); segs.pop(max(k, into))
+    k = 0
+    while k < len(segs) and len(segs) > 1:                       # слишком короткие реплики — к соседу
+        if segs[k][2] - segs[k][1] < 1.2: merge(k, k - 1 if k > 0 else k + 1); k = max(k - 1, 0)
+        else: k += 1
+    while len(segs) > 4:
+        k = min(range(len(segs)), key=lambda j: segs[j][2] - segs[j][1]); merge(k, k - 1 if k > 0 else k + 1)
+    cuts = []
+    for k in range(1, len(segs)):
+        c = snap(segs[k][1] - 0.05)
+        cuts.append(min(max(c, (cuts[-1] if cuts else 0) + 0.8), clip - 0.8))
+    seen = {}; shots = []
+    for k, (w, _, _) in enumerate(segs):
+        t0 = 0.0 if k == 0 else cuts[k - 1]; t1 = clip - 0.025 if k == len(segs) - 1 else cuts[k]
+        if len(w) == 1:
+            m = MT[w[0]]; j = seen.get(w[0], 0); seen[w[0]] = j + 1
+            txt = (f"close-up of {m['C']}'s face{m['FACEREF']}{m.get('MICFACE', '')}: {m['S']} sings {m['P']} line straight into the camera, eyes full of emotion" if j % 2 == 0 else
+                   f"medium close-up of {m['C']}: {m['S']} {m.get('SINGS', 'sings')}, turning slightly toward the camera")
+        else:
+            txt = f"medium two-shot of {join_names([MT[i]['C'] for i in w])}: they sing this line together, turning toward each other, then look back at the camera"
+        shots.append(f"[Shot {k + 1}, {fmt(t0)}-{fmt(t1)}s] " + (txt[:1].upper() + txt[1:] if k == 0 else "Hard cut to a " + txt) + ".")
+    return " ".join(shots)
+
+# ----------------------------------------------------------------------------- сюжетный режим: раскадровка по секциям песни
+CAMERAS = {"wide": "Static wide establishing shot of the whole place; the camera slowly pushes in.",
+           "push": "The camera pushes in slowly from a medium shot to a close-up.",
+           "track": "A smooth tracking shot follows the characters as they move.",
+           "arc": "The camera makes a slow arc of about 30 degrees around the characters.",
+           "close": "Close-up on the faces with a shallow depth of field; the camera is almost still.",
+           "crane": "A crane shot descends slowly from high above toward the characters.",
+           "handheld": "Handheld camera with a slight natural shake, close to the action.",
+           "pov": "Point-of-view shot through the eyes of one of the characters.",
+           # 5.2: крупные планы для режима «только крупные» (и для любого сюжета)
+           "eyes": "Extreme close-up of the eyes, framed from the brows to the bridge of the nose; the camera is almost still, extremely shallow depth of field.",
+           "lips": "Extreme close-up of the lips and the chin, framed from just below the nose to the chin; extremely shallow depth of field.",
+           "hands": "Extreme close-up of the hands and the wrists only; the face is out of frame; the camera follows the hands closely.",
+           "profile": "Close-up of the face in profile against the dark, outlined by a cold rim light; the camera drifts slowly along the profile.",
+           "headlock": "Head-mounted camera: the close-up face keeps exactly the same position and size in the frame while the world behind swings and rotates around it.",
+           "macro": "Macro close-ups of details: skin, eyelashes, fingertips, fabric and light, with extremely shallow depth of field."}
+CAMERA_AUTO = ["wide", "push", "track", "close", "arc"]
+CAMERA_AUTO_CLOSE = ["close", "eyes", "headlock", "profile", "hands", "lips"]
+CLOSE_CAMS = {"close", "eyes", "lips", "hands", "profile", "headlock", "macro"}
+STORY_MIX_AUTO = {"intro": "story", "verse": "alternate", "prechorus": "performance", "chorus": "performance", "bridge": "story",
+                  "breakdown": "performance", "solo": "performance", "outro": "story"}
+PERSON_ONLY_STORY = ("From every character picture take only the person and their outfit: the background in those pictures is never part of the scene, "
+                     "and nobody holds or plays a musical instrument in this shot unless the action below says so. A character picture may be a reference sheet "
+                     "with a full-body view and a face close-up of the same person: use both views for that one person and never reproduce the panels, their layout or borders.")
+
+def story_on(project): return bool((project.get("story") or {}).get("on"))
+def story_beat(project, key): return ((project.get("story") or {}).get("beats") or {}).get(str(key)) or {}
+def story_mix(beat, kind):
+    m = beat.get("mix") or "auto"
+    return STORY_MIX_AUTO.get(kind, "alternate") if m == "auto" else m
+
+def apply_story(project, song, slots):
+    """Сюжетный режим: клипы секции с действием в раскадровке становятся сюжетными кадрами (все, по очереди или ни одного)."""
+    if not story_on(project): return
+    q = dict(project, slots=slots); k_in = {}
+    for s in slots:
+        key, sec = slot_section(q, song, s)
+        if key is None: continue
+        s["section"] = key; b = story_beat(project, key)
+        if not (b.get("action") or "").strip(): continue
+        k = k_in.get(key, 0); k_in[key] = k + 1; mix = story_mix(b, sec["kind"])
+        if mix == "story" or (mix == "alternate" and k % 2 == 0): s["template"] = "story"
+
+def story_who(project, beat, ms, focus):
+    out = []
+    for w in beat.get("who") or []:
+        try: i = int(w) - 1
+        except (TypeError, ValueError): continue
+        if 0 <= i < len(ms) and i not in out: out.append(i)
+    if not out:                                                    # имена в тексте действия
+        act = (beat.get("action") or "").lower()
+        out = [i for i, m in enumerate(ms) if re.search(r"(?<!\w)" + re.escape(m["char"]["name"].lower()) + r"(?!\w)", act)]
+    return sorted(out) or [focus]
+
+def slot_scene_id(project, song, slot):
+    if slot.get("template") != "story": return project.get("scene_id")
+    key, _ = slot_section(project, song, slot)
+    sid = story_beat(project, key).get("scene_id") if key is not None else None
+    return sid if sid and find("scenes", sid) else project.get("scene_id")
+
+def story_index(project, song, slot):
+    """Номер сюжетного кадра внутри секции и сколько их всего (чтобы действие развивалось, а не повторялось)."""
+    key, _ = slot_section(project, song, slot); same = []
+    for s in project.get("slots", []):
+        if s.get("template") == "story" and slot_section(project, song, s)[0] == key: same.append(s["n"])
+    return (same.index(slot["n"]) if slot["n"] in same else 0), max(len(same), 1)
+
+def story_moment(action, k, K):
+    """5.2: действие секции делится между её клипами, чтобы клипы не повторяли одно и то же.
+    «A | B | C» — явные моменты по клипам; иначе предложения раздаются по клипам по порядку."""
+    if K <= 1 or not action or "[Shot" in action: return action, False
+    if "|" in action:
+        parts = [x.strip() for x in action.split("|") if x.strip()]
+    else:
+        parts = [x.strip() for x in re.split(r"(?<=[.!?])\s+", action) if x.strip()]
+    n = len(parts)
+    if n <= 1: return action, False
+    if n >= K: return " ".join(parts[k * n // K:(k + 1) * n // K]), False
+    i = k * n // K
+    return parts[i], (k > 0 and (k - 1) * n // K == i)          # второй клип на то же предложение — пометка «повтор»
+
+def compose_story(project, slot, ms, song, tpl):
+    st = DB["settings"]; N = len(ms); key, sec = slot_section(project, song, slot); beat = story_beat(project, key) if key is not None else {}
+    scene = find("scenes", slot_scene_id(project, song, slot)) or find("scenes", project.get("scene_id"))
+    refs = build_refs(project, scene["id"])
+    main_n = {r["member"]: r["n"] for r in refs if r["role"] == "main"}; face_n = {r["member"]: r["n"] for r in refs if r["role"] == "face"}
+    scene_n = next((r["n"] for r in refs if r["role"] == "scene"), None); ref = f"<Picture {scene_n}>" if scene_n else ""
+    focus = min(max(int(slot.get("focus") or 1), 1), N) - 1
+    who = story_who(project, beat, ms, focus)
+    vox = slot_vox(project, song, slot); sing, whole, parts = sing_plan(project, slot, ms, vox, song)
+    MT = [member_tokens(dict(m), face_n.get(i)) for i, m in enumerate(ms)]
+    clip = clip_info(project, song)["seconds"]; k, K = story_index(project, song, slot)
+    tok = dict(MT[who[0]]); tok.update({"LOCN": scene["noun"] + (f" from {ref}" if ref else ""), "AMBIENT": scene["ambient"], "GROUND": scene["ground"], "end": fmt(clip - 0.025)})
+    action = (beat.get("action") or "").strip() or expand("{C} stands alone in {LOCN}, lost in thought; {AMBIENT}.", tok)
+    action, rep = story_moment(action, k, K)
+    cam = beat.get("camera") or "auto"
+    mc = re.match(r"\s*\[(\w+)\]\s*", action)                 # 5.2.1: «[lips] ...» — свой ракурс для этого момента
+    if mc and mc.group(1).lower() in CAMERAS: cam, action, rep = mc.group(1).lower(), action[mc.end():], False
+    moment_lips = bool(mc and cam == "lips")                       # момент «[lips]» поёт, даже если секция без липсинка
+    if project.get("closeup_only") and cam not in CLOSE_CAMS: cam = "auto"          # 5.2: общие планы в режиме «только крупные» не берём
+    if cam == "auto":
+        cu = bool(project.get("closeup_only")); lst = CAMERA_AUTO_CLOSE if cu else CAMERA_AUTO
+        cam = lst[(k + (int(slot["n"]) if cu else 0)) % len(lst)]          # крупные: сдвиг по номеру клипа, чтобы соседние секции не начинались одинаково
+    elif rep and project.get("closeup_only"):
+        cam = CAMERA_AUTO_CLOSE[(CAMERA_AUTO_CLOSE.index(cam) + 1) % len(CAMERA_AUTO_CLOSE)] if cam in CAMERA_AUTO_CLOSE else cam   # тот же момент ещё раз — хотя бы другим ракурсом
+    singing = [i for i in sing if i in who] if (beat.get("sing", True) or moment_lips) else []
+    if "[Shot" in action: body = action
+    else:
+        body = f"[Shot 1, 0-{fmt(clip - 0.025)}s] {CAMERAS.get(cam, '')} {action}".replace("  ", " ")
+        if K > 1: body += f" This is moment {k + 1} of {K} of the same scene: continue the action naturally from the previous moment without repeating it."
+    head = " ".join(f"Use <Picture {main_n[i]}> as the exact identity and wardrobe anchor for {t['C']}: {t['DESC']}." for i, t in enumerate(MT)) + " " + PERSON_ONLY_STORY
+    for i, t in enumerate(MT):
+        if face_n.get(i): head += f" Use <Picture {face_n[i]}> only as the face and full-body design reference for {t['C']} (it may be a multi-panel sheet: do not reproduce its layout or borders)."
+    head += (f" Use {ref} as the exact location anchor: {scene['desc']}." if ref else f" The location: {scene['desc']}.") + " Use <Audio 1> as the exact timeline for all motion."
+    parts_out = [head]
+    off = [i for i in range(N) if i not in who]
+    if off: parts_out.append(f"Only {join_names([MT[i]['C'] for i in who])} {'is' if len(who) == 1 else 'are'} in frame; {join_names([MT[i]['C'] for i in off])} {'is' if len(off) == 1 else 'are'} off-screen.")
+    if singing:
+        for i in singing: MT[i].setdefault("SINGS", "sings")
+        parts_out.append(vocal_lips(MT, singing, [i for i in who if i not in singing], vox, whole, clip, slot.get("lyrics"), project, parts))
+    else: parts_out.append(f"{MT[who[0]]['Pc']} lips stay closed for every frame, no singing." if len(who) == 1 else "Everyone's lips stay closed for every frame, no singing.")
+    parts_out.append(body)
+    style = project.get("style") or st["style"]
+    lock = (f"Lock the location{' to ' + ref if ref else ''}: keep the same place, light and layout; the camera may move anywhere within it. Lock the style: {style}. "
+            f"Even in close-ups the background behind every face stays {tok['LOCN']}, never a plain grey studio backdrop. "
+            "No extra characters, no extra hands, no extra fingers, no musical instruments unless the action names one, " + (CLOSEUP_NEG if project.get("closeup_only") else "")
+            + "no text, no logos, no environmental morphing.")
+    parts_out.append(lock)
+    if (slot.get("direction") or "").strip(): parts_out.insert(len(parts_out) - 1, "Director's notes for this clip (follow them exactly): " + slot["direction"].strip())
+    if project.get("extra"): parts_out.append(project["extra"])
+    return expand("\n".join(parts_out), tok)
+
+def story_brief(project, song):
+    """Задание для режиссёра (ИИ в чате или локальная LLM): песня по секциям, состав, места -> раскадровка JSON."""
+    ms = members(project); secs = song_sections(project, song); clip = clip_info(project, song)["seconds"] if song.get("analysis") else 0
+    vm = voice_map(project, ms, song) if ms else {}
+    def who_sings(v):
+        if not v: return ""
+        ix = voice_members(v, vm, singer_idx(ms)) or []
+        return join_names([ms[i]["char"]["name"] for i in ix]) or v
+    L = ["You are the director of a music video. Write a storyboard for it: what happens on screen in every section of the song.", "",
+         f"SONG: {song['name']}, {song['analysis']['bpm']} BPM, {song['analysis']['duration']:.0f} s. The video is made of {clip:.1f}-second AI-generated clips (MiniMax H3), each clip is one shot or a few hard cuts."]
+    if (project.get("story") or {}).get("logline"): L.append("STORY IDEA FROM THE AUTHOR: " + project["story"]["logline"])
+    L += ["", "CAST (use these names exactly):"]
+    for i, m in enumerate(ms):
+        L.append(f"- {m['char']['name']} ({m['char'].get('pron', 'she')}): {m['char']['desc']}. Plays: {m['instr']['plays']}." + (" Sings." if m.get("sings") else ""))
+    L += ["", "LOCATIONS (use the id):"]
+    for sc in DB["scenes"]: L.append(f"- {sc['id']}: {sc['name']} — {sc['desc']}")
+    L += ["", "SECTIONS (index, name, time, number of clips, lyrics with who sings):"]
+    for j, sc in enumerate(secs):
+        n = max(int(round((sc["t1"] - sc["t0"]) / clip)) if clip else 1, 1)
+        L.append(f"{j}. {sc['name']} [{sc['kind']}] {sc['t0']:.0f}-{sc['t1']:.0f} s, about {n} clip(s)")
+        for l in sc["lines"]:
+            w = who_sings(l["voice"]); L.append(f"     {w + ': ' if w else ''}{l['text']}")
+    L += ["", "RULES:",
+          "- For every section give: mix (\"story\" = only story shots, \"performance\" = the band playing, \"alternate\" = story and performance in turns, \"auto\"), who is in frame, location id, camera, sing, action.",
+          "- action: 1-3 concrete visual sentences in English, present tense, what the camera sees: actions, gestures, light, weather. Use the character names exactly. "
+          "No dialogue, no text on screen, no abstract words the camera cannot film. Do not describe singing or lip movement: the program adds lip-sync itself.",
+          "- Keep the story readable: a beginning, a turn and an ending across the sections; quiet sections suit story, loud choruses suit performance.",
+          *(["- CLOSE-UPS ONLY: the video never shows a wide or full-body shot. Every action is filmed as a close-up of a face, eyes, lips, hands, a profile or a detail. "
+              "Write actions that read in a close-up: a glance, a breath, light moving across the skin, fingers touching something, hair moving."] if project.get("closeup_only") else []),
+          ("- camera: one of auto, close, eyes, lips, hands, profile, headlock, macro." if project.get("closeup_only") else "- camera: one of auto, wide, push, track, arc, close, crane, handheld, pov."),
+          "- sing: true if the singers in frame should lip-sync their lines in this section's story shots.",
+          "- A section with several clips: split its action into moments with \" | \" (one moment per story clip, in order), so the clips continue the story instead of repeating it. A moment may start with its own camera in brackets, e.g. \"[lips] ...\".",
+          "- Leave action empty for sections that should stay pure performance.", "",
+          "Answer with JSON only, in this form:",
+          '{"logline": "one sentence", "beats": [{"section": 0, "mix": "story", "who": ["Name"], "scene": "location id", "camera": "wide", "sing": false, "action": "..."}]}']
+    return "\n".join(L)
+
+def parse_storyboard(text, project, song):
+    """JSON раскадровки (из чата или LLM) -> project['story']. Терпит ```json```, лишний текст вокруг, имена вместо номеров."""
+    t = text or ""; a, b = t.find("{"), t.rfind("}")
+    if a < 0 or b <= a: raise ValueError(tx("В ответе нет JSON раскадровки"))
+    try: data = json.loads(t[a:b + 1])
+    except json.JSONDecodeError as e: raise ValueError(tx("JSON раскадровки не читается: {0}", e))
+    beats_in = data.get("beats") if isinstance(data, dict) else data
+    if not isinstance(beats_in, list): raise ValueError(tx("В JSON нет списка beats"))
+    ms = members(project); secs = song_sections(project, song); out = {}
+    for b in beats_in:
+        if not isinstance(b, dict): continue
+        sx = b.get("section"); j = None
+        if isinstance(sx, int) or (isinstance(sx, str) and sx.strip().isdigit()): j = int(sx)
+        elif isinstance(sx, str): j = next((k for k, sc in enumerate(secs) if sc["name"].strip().lower() == sx.strip().lower()), None)
+        if j is None or not 0 <= j < len(secs): continue
+        who = []
+        for w in b.get("who") or []:
+            i = next((i for i, m in enumerate(ms) if m["char"]["name"].strip().lower() == str(w).strip().lower()), None)
+            if i is None and str(w).strip().isdigit(): i = int(str(w).strip()) - 1
+            if i is not None and 0 <= i < len(ms) and str(i + 1) not in who: who.append(str(i + 1))
+        sc = b.get("scene") or ""; sc = next((x["id"] for x in DB["scenes"] if x["id"] == sc or x["name"].strip().lower() == str(sc).strip().lower()), "")
+        cam = str(b.get("camera") or "auto").strip().lower(); mix = str(b.get("mix") or "auto").strip().lower()
+        out[secs[j]["key"]] = {"name": secs[j]["name"], "mix": mix if mix in ("auto", "story", "performance", "alternate") else "auto", "who": who, "scene_id": sc,
+                               "camera": cam if cam == "auto" or cam in CAMERAS else "auto", "sing": bool(b.get("sing", True)), "action": str(b.get("action") or "").strip()}
+    if not out: raise ValueError(tx("В раскадровке не нашлось ни одной секции песни"))
+    return {"logline": str(data.get("logline") or "") if isinstance(data, dict) else "", "beats": out}
+
+def llm_storyboard(brief):
+    """Локальная LLM с OpenAI-совместимым API (KoboldCpp, LM Studio, Ollama, llama.cpp server): адрес и модель в настройках."""
+    st = DB["settings"]; url = (st.get("llm_url") or "").strip().rstrip("/")
+    if not url: raise ValueError(tx("Укажите адрес локальной LLM в настройках (например http://127.0.0.1:5001/v1)"))
+    if not url.endswith("/chat/completions"): url += "/chat/completions"
+    body = {"model": st.get("llm_model") or "local", "temperature": 0.8, "max_tokens": 4000,
+            "messages": [{"role": "system", "content": "You are a creative, precise music video director. You answer with valid JSON only."}, {"role": "user", "content": brief}]}
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST"); req.add_header("Content-Type", "application/json")
+    if (st.get("llm_key") or "").strip(): req.add_header("Authorization", "Bearer " + st["llm_key"].strip())
+    log(tx("Раскадровка: спрашиваю локальную LLM ({0})...", url))
+    try:
+        with urllib.request.urlopen(req, timeout=900) as r: res = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e: raise RuntimeError(tx("LLM ответила ошибкой: ") + e.read().decode("utf-8", "replace")[:400])
+    except Exception as e: raise RuntimeError(tx("LLM недоступна: {0}", e))
+    try: return res["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError): raise RuntimeError(tx("Непонятный ответ LLM: ") + json.dumps(res)[:300])
 
 # ----------------------------------------------------------------------------- ComfyUI
 HOST = None
@@ -740,7 +1457,7 @@ def api_nodes(wf):
             "noise": [(i, title(n)) for i, n in wf.items() if n.get("class_type") == "RandomNoise"],
             "duration": [(i, title(n)) for i, n in wf.items() if n.get("class_type") == "PrimitiveFloat" and "duration" in title(n).lower()]}
 
-def patch_workflow(wf0, project, slot, prompt, image_names, audio_name, take=1, seed=None):
+def patch_workflow(wf0, project, slot, prompt, image_names, audio_name, take=1, seed=None, mode=None, latent=None, save_latent=False):
     st = DB["settings"]; wf = copy.deepcopy(wf0); nd = api_nodes(wf)
     pn = [i for i, _ in nd["prompt"]]
     if len(pn) != 1: raise Fatal(tx("Нужна ровно одна нода промпта (в названии '{0}', с полем value), найдено: {1}", st['prompt_title'], pn))
@@ -768,7 +1485,53 @@ def patch_workflow(wf0, project, slot, prompt, image_names, audio_name, take=1, 
         cur = wf[i]["inputs"].get("filename_prefix")
         if isinstance(cur, list) and str(cur[0]) in wf and "value" in wf[str(cur[0])]["inputs"]: wf[str(cur[0])]["inputs"]["value"] = prefix
         else: wf[i]["inputs"]["filename_prefix"] = prefix
+    if mode or latent or save_latent: apply_quality(wf, mode, project, slot, take, latent, save_latent)
     return wf
+
+# ----------------------------------------------------------------------------- черновик -> чистовик
+# Черновик: в двухпроходном workflow включается переключатель «ЧЕРНОВИК» (только проход 1, движение), латент прохода 1
+# сохраняется нодой T8 Native Latent Checkpoint Save. Чистовик из выбранного черновика: тот же seed, латент загружается
+# вместо прохода 1, и считается только проход 2 (апскейл + детали). Без нод T8 чистовик считается целиком с тем же seed.
+CKPT_SAVE, CKPT_LOAD = "MiniMaxH3NativeLatentCheckpointSaveT8Advanced", "MiniMaxH3NativeLatentCheckpointLoadT8Advanced"
+LC_SAVE, LC_LOAD, LC_TEXT = "990001", "990002", "990003"
+_NODE_OK = {}
+def comfy_has(cls):
+    if cls not in _NODE_OK:
+        try: _NODE_OK[cls] = cls in (http("GET", "/object_info/" + cls, timeout=30) or {})
+        except Exception: return False
+    return _NODE_OK[cls]
+def draft_flags(wf):
+    t = lambda n: (n.get("_meta") or {}).get("title", "")
+    return [i for i, n in wf.items() if n.get("class_type") == "PrimitiveBoolean" and re.search(r"черновик|чернетк|draft", t(n), re.I) and "value" in n.get("inputs", {})]
+def latent_tap(wf):
+    """Нода, куда входит латент прохода 1: Separate AV Latent сразу после SamplerCustomAdvanced (или ID из настроек)."""
+    tid = str(DB["settings"].get("latent_tap_node_id") or "").strip()
+    if tid: return tid if tid in wf and isinstance(wf[tid].get("inputs", {}).get("av_latent"), list) else None
+    c = [i for i, n in wf.items() if n.get("class_type") == "LTXVSeparateAVLatent" and isinstance(n.get("inputs", {}).get("av_latent"), list)
+         and (wf.get(str(n["inputs"]["av_latent"][0])) or {}).get("class_type") == "SamplerCustomAdvanced"]
+    return c[0] if len(c) == 1 else None
+def apply_quality(wf, mode, project, slot, take, latent=None, save_latent=False):
+    fl = draft_flags(wf)
+    if mode in ("draft", "final"):
+        if not fl: raise Fatal(tx("В workflow нет переключателя черновика (нода Boolean со словом «ЧЕРНОВИК» или «draft» в названии): режим «черновик / чистовик» недоступен"))
+        for i in fl: wf[i]["inputs"]["value"] = mode == "draft"
+    tap = latent_tap(wf)
+    if save_latent and tap:
+        wf[LC_SAVE] = {"class_type": CKPT_SAVE, "_meta": {"title": "Lily Cut: latent draft"},
+                       "inputs": {"av_latent": wf[tap]["inputs"]["av_latent"], "filename_prefix": f"lilycut/{safe_name(project['name'])}/clip_{slot['n']:02d}_t{take}",
+                                  "checkpoint_id": f"lilycut_{project.get('plan_id') or 'plan'}_{slot['n']:02d}_t{take}", "confirm_save": True, "verify_after_write": True, "hash_chunk_megabytes": 8}}
+        wf[tap]["inputs"]["av_latent"] = [LC_SAVE, 0]
+        wf[LC_TEXT] = {"class_type": "PreviewAny", "_meta": {"title": "Lily Cut: latent path"}, "inputs": {"source": [LC_SAVE, 2]}}
+    if latent and tap:
+        wf[LC_LOAD] = {"class_type": CKPT_LOAD, "_meta": {"title": "Lily Cut: latent from draft"},
+                       "inputs": {"checkpoint_path": latent, "expected_manifest_json": "", "expected_file_sha256": "", "hash_chunk_megabytes": 8}}
+        wf[tap]["inputs"]["av_latent"] = [LC_LOAD, 0]
+    return wf
+def latent_from_texts(texts):
+    v = texts.get(LC_TEXT)
+    v = (v[0] if isinstance(v, list) and v else v) or ""
+    v = str(v).strip().strip('"')
+    return v if v.endswith(".safetensors") else None
 
 def queue_ids():
     q = http("GET", "/queue"); ids = set()
@@ -776,10 +1539,30 @@ def queue_ids():
         for it in q.get(k, []): ids.add(it[1])
     return ids
 
-def run_prompt(wf):
+_FILLED = set()
+def fill_new_inputs(wf):
+    """Кастомная нода обновилась и получила новый обязательный параметр, которого нет в сохранённом workflow:
+    подставляем значение по умолчанию из самой ноды. Входы без значения по умолчанию не угадываем — о них скажет ComfyUI."""
+    info = {}
+    for nid, n in wf.items():
+        cls = n.get("class_type")
+        if not cls: continue
+        if cls not in info:
+            try: info[cls] = (http("GET", "/object_info/" + urllib.parse.quote(cls, safe=""), timeout=30) or {}).get(cls) or {}
+            except Exception: info[cls] = {}
+        for name, spec in ((info[cls].get("input") or {}).get("required") or {}).items():
+            opts = spec[1] if isinstance(spec, (list, tuple)) and len(spec) > 1 and isinstance(spec[1], dict) else {}
+            if name in n.setdefault("inputs", {}) or opts.get("default") is None: continue
+            n["inputs"][name] = opts["default"]
+            if (cls, name) not in _FILLED:
+                _FILLED.add((cls, name)); log(tx("Нода {0} обновилась: новый параметр {1} = {2} (по умолчанию)", cls, name, opts["default"]))
+    return wf
+
+def run_prompt(wf, texts=None):
     st = DB["settings"]; cid = str(uuid.uuid4())
     while True:
         if not find_host(wait=True): raise Fatal(tx("Остановлено"))
+        fill_new_inputs(wf)
         try: r = http("POST", "/prompt", {"prompt": wf, "client_id": cid})
         except urllib.error.HTTPError as e: raise Fatal(tx("ComfyUI отклонил workflow: ") + e.read().decode("utf-8", "replace")[:1200])
         except Exception as e: log(tx("Не удалось отправить: {0}", e)); time.sleep(10); continue
@@ -797,6 +1580,9 @@ def run_prompt(wf):
                         files = []
                         for out in h[pid].get("outputs", {}).values():
                             for o in out.get("images", []): files.append((o.get("subfolder", "") + "/" + o.get("filename", "")).lstrip("/"))
+                        if texts is not None:                # текстовые выходы (Preview as Text): путь к латенту черновика
+                            for nid, out in h[pid].get("outputs", {}).items():
+                                if out.get("text"): texts[nid] = out["text"]
                         return files
                 if pid in queue_ids(): lost = 0
                 else:
@@ -1019,6 +1805,314 @@ def mark_video(path, rep):
             except OSError: pass
     rep.append(tx("Невидимая метка: не получилось (подробности в журнале), ролик сохранён без неё"))
 
+# ----------------------------------------------------------------------------- 5.2: «камера на голове» — стабилизация клипа по лицу (lilycut_headlock.py, OpenCV)
+HEADLOCK_SCRIPT = os.path.join(HERE, "lilycut_headlock.py")
+_CV_PY = {}
+def has_cv(py):
+    if py not in _CV_PY:
+        try:
+            r = subprocess.run([py, "-c", "import cv2, numpy; print(cv2.__version__)"], capture_output=True, text=True, timeout=120)
+            _CV_PY[py] = r.stdout.strip().splitlines()[-1] if r.returncode == 0 and r.stdout.strip() else None
+        except Exception: _CV_PY[py] = None
+    return _CV_PY[py]
+def cv_python():
+    """Python с OpenCV: из настроек, иначе тот, что запустил Lily Cut, иначе Python ComfyUI (там OpenCV почти всегда есть)."""
+    p = (DB["settings"].get("cv_python") or "").strip().strip('"')
+    if p: return (p, has_cv(p)) if os.path.isfile(p) else (None, None)
+    for c in [sys.executable] + [x for x in [(DB["settings"].get("mark_python") or "").strip().strip('"')] if x] + torch_python_candidates():
+        v = has_cv(c)
+        if v: return c, v
+    return None, None
+def yunet_path():
+    pth = os.path.join(HERE, "models", "face_detection_yunet_2023mar.onnx")
+    return pth if os.path.isfile(pth) else ""
+def headlock_status():
+    py, v = cv_python()
+    return {"python": py, "opencv": v, "yunet": bool(yunet_path()), "script": os.path.isfile(HEADLOCK_SCRIPT)}
+def slot_headlock(proj, song, slot):
+    """Стабилизировать ли клип по лицу: вручную вкл/выкл, иначе по шаблону «на голове» или сюжетной камере «на голове»."""
+    v = str(slot.get("headlock") or "")
+    if v in ("on", "off"): return v == "on"
+    t = TPL.get(slot.get("template")) or {}
+    if t.get("headlock"): return True
+    if slot.get("template") == "story" and song:
+        key, _ = slot_section(proj, song, slot)
+        return key is not None and story_beat(proj, key).get("camera") == "headlock"
+    return False
+HEADLOCK_ERRORS = ((r"лицо удалось отследить только в (\d+)% кадров — стабилизация была бы хуже исходника", lambda m: tx("лицо удалось отследить только в {0}% кадров — стабилизация была бы хуже исходника", m.group(1))),
+                   (r"не открылся файл: (.+)", lambda m: tx("не открылся файл: {0}", m.group(1))),
+                   (r"в файле нет кадров", lambda m: tx("в файле нет кадров")))
+def headlock_error(msg):
+    """Ошибки lilycut_headlock.py (отдельный процесс, пишет по-русски) на языке интерфейса."""
+    msg = re.sub(r"^ОШИБКА:\s*", "", str(msg).strip())
+    for pat, f in HEADLOCK_ERRORS:
+        m = re.search(pat, msg)
+        if m: return f(m)
+    return msg
+def headlock_clip(proj, slot, take, rep):
+    """Стабилизированная копия выбранного дубля (кэш рядом с клипом). Ошибка -> исходный клип и строка в отчёте."""
+    src = os.path.join(DATA, take["clip_local"]); st = DB["settings"]
+    sig = f"{os.path.getmtime(src):.0f}|{st.get('headlock_rot', 0.8)}|{st.get('headlock_zmax', 1.5)}|{bool(yunet_path())}"
+    if take.get("lock_sig") == sig and take.get("lock_local") and os.path.exists(os.path.join(DATA, take["lock_local"])):
+        rep.append(tx("  клип {0}: камера на голове (готовая копия)", f"{slot['n']:02d}")); return os.path.join(DATA, take["lock_local"])
+    py, v = cv_python()
+    if not py:
+        rep.append(tx("  клип {0}: камера на голове пропущена — не найден Python с OpenCV (Настройки → «Python с OpenCV»)", f"{slot['n']:02d}")); return src
+    out = src[:-4] + "_lock.mp4"
+    cmd = [py, HEADLOCK_SCRIPT, src, out, "--ffmpeg", tool("ffmpeg"), "--rot", str(st.get("headlock_rot", 0.8)), "--zmax", str(st.get("headlock_zmax", 1.5))]
+    if yunet_path(): cmd += ["--yunet", yunet_path()]
+    log(tx("Камера на голове: клип {0}...", f"{slot['n']:02d}"))
+    try:
+        r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=1800, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        res = json.loads((r.stdout.strip().splitlines() or ["{}"])[-1]) if r.returncode == 0 else {}
+    except Exception as e: r, res = None, {"err": str(e)}
+    if not res.get("ok"):
+        err = headlock_error((res.get("err") or (r.stderr if r else "") or "")[-300:])
+        log(tx("Камера на голове: клип {0} не получился: {1}", f"{slot['n']:02d}", err)); rep.append(tx("  клип {0}: камера на голове не получилась (подробности в журнале), взят обычный клип", f"{slot['n']:02d}")); return src
+    take["lock_local"] = os.path.relpath(out, DATA).replace("\\", "/"); take["lock_sig"] = sig
+    face = {"yunet": tx("лицо найдено (YuNet)"), "haar": tx("лицо найдено"), "center": tx("лицо не найдено, держу центр кадра")}.get(res.get("face"), res.get("face"))
+    rep.append(tx("  клип {0}: камера на голове — {1}, слежение {2}% кадров, зум {3}, голова гуляла на {4} px и {5}°", f"{slot['n']:02d}", face, int(res.get("tracked", 0) * 100), res.get("zoom"), res.get("move_px"), res.get("rot_deg")))
+    return out
+
+# ----------------------------------------------------------------------------- финальная полировка: цвет, зерно, виньетка, леттербокс, LUT
+LOOKS = {"none": "",
+         "teal_orange": "colorbalance=rs=-0.07:gs=-0.02:bs=0.09:rh=0.08:gh=0.02:bh=-0.08,eq=contrast=1.08:saturation=1.08",
+         "gothic": "eq=contrast=1.14:brightness=-0.03:saturation=0.72,colorbalance=bs=0.07:bm=0.03:rh=-0.03",
+         "warm_film": "colorbalance=rm=0.05:gm=0.02:bm=-0.06,curves=all='0/0.04 0.5/0.52 1/0.96',eq=saturation=1.05",
+         "cold_night": "colorbalance=bs=0.10:bm=0.06:rh=-0.04,eq=saturation=0.88:contrast=1.06",
+         "bleach": "eq=saturation=0.5:contrast=1.28:brightness=-0.02",
+         "noir": "hue=s=0,eq=contrast=1.32:brightness=-0.02",
+         "vivid": "eq=saturation=1.28:contrast=1.06"}
+def look_summary(look):
+    lk = look or {}; x = []
+    if (lk.get("preset") or "none") != "none": x.append(f"{lk['preset']} {int(float(lk.get('strength') if lk.get('strength') not in (None, '') else 100))}%")
+    if (lk.get("lut") or "").strip(): x.append("LUT " + os.path.basename(lk["lut"].strip().strip('"')))
+    if int(lk.get("grain") or 0): x.append(tx("зерно {0}", int(lk["grain"])))
+    for k, t in (("sharpen", tx("резкость")), ("vignette", tx("виньетка")), ("letterbox", tx("полосы 2.39:1"))):
+        if lk.get(k): x.append(t)
+    if float(lk.get("fade_in") or 0) > 0: x.append(tx("проявление {0} с", lk["fade_in"]))
+    if (lk.get("glitch") or "off") != "off" or (lk.get("glitch_times") or "").strip():
+        x.append(tx("глитчи: {0}, сила {1}", tx(GLITCH_NAMES.get(lk.get("glitch") or "off", "")) or tx("только ручные"), int(lk.get("glitch_power") or 2)))
+    if (lk.get("lyrics") or "off") != "off": x.append(tx("живой текст ({0})", tx(LYR_NAMES.get(lk["lyrics"], lk["lyrics"]))))
+    return ", ".join(x)
+def look_active(look):
+    lk = look or {}
+    return bool((LOOKS.get(lk.get("preset") or "none")) or (lk.get("lut") or "").strip() or int(lk.get("grain") or 0) > 0 or lk.get("vignette")
+                or lk.get("letterbox") or lk.get("sharpen") or float(lk.get("fade_in") or 0) > 0
+                or (lk.get("glitch") or "off") != "off" or (lk.get("glitch_times") or "").strip() or (lk.get("lyrics") or "off") != "off")
+
+# ---- 5.2: глитчи по музыке и живой текст песни (часть полировки; время = время песни, итоговое видео начинается с 0 песни)
+GLITCH_NAMES = {"off": "", "bars": "каждый такт", "half": "каждые 2 доли", "accents": "акценты песни", "sections": "смена секций и дропы"}
+LYR_NAMES = {"off": "", "float": "строки плавают вокруг", "bottom": "внизу по центру"}
+GLITCH_D = {1: 0.08, 2: 0.14, 3: 0.22}                     # длительность сбоя, с
+def parse_times(txt):
+    """«12.5, 47, 1:23.4» -> секунды."""
+    out = []
+    for x in re.split(r"[,;\s]+", txt or ""):
+        x = x.strip()
+        if not x: continue
+        try:
+            if ":" in x: m_, s_ = x.rsplit(":", 1); out.append(int(m_) * 60 + float(s_))
+            else: out.append(float(x))
+        except ValueError: continue
+    return sorted(t for t in out if t >= 0)
+def accent_times(song):
+    """Акценты: самые сильные удары песни (onset), не чаще одной доли. Кэш в song['accents']. Нужен librosa."""
+    a = song["analysis"]
+    if (song.get("accents") or {}).get("when") == a.get("when"): return song["accents"]["t"]
+    import numpy as np, librosa
+    wav, tmp = to_wav(file_path("songs", song["file"]))
+    try: y, sr = librosa.load(wav, sr=22050, mono=True)
+    finally:
+        if tmp:
+            try: os.remove(wav)
+            except OSError: pass
+    hop = 512; oe = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
+    pk = librosa.util.peak_pick(oe, pre_max=3, post_max=3, pre_avg=10, post_avg=10, delta=float(np.std(oe)) * 0.5, wait=max(int(a["period"] * sr / hop), 1))
+    if len(pk) == 0: return []
+    thr = np.percentile(oe[pk], 75); t = librosa.frames_to_time(pk[oe[pk] >= thr], sr=sr, hop_length=hop)
+    t = [round(float(x), 3) for x in t][:120]
+    song["accents"] = {"t": t, "when": a.get("when")}
+    return t
+def glitch_events(look, proj, song, rep=None):
+    """-> (сетка (смещение, период) или None, список моментов)."""
+    lk = look or {}; mode = lk.get("glitch") or "off"; a = song["analysis"]; grid = None; ts = []
+    P = a["period"]; tf = a["t_first"]
+    if mode in ("bars", "half"):
+        per = a["bar"] if mode == "bars" else 2 * P; grid = ((per - tf % per) % per, per)
+    elif mode == "accents":
+        try: ts = accent_times(song)
+        except Exception as e:
+            per = a["bar"]; grid = ((per - tf % per) % per, per)
+            if rep is not None: rep.append(tx("Глитчи: акценты не найдены ({0}), беру каждый такт", e))
+    elif mode == "sections":
+        stc = song_structure(song)
+        ts = [sc["t0"] for sc in (stc or {}).get("sections", [])[1:]] if stc else [x["t0"] for x in song_sections(proj, song)[1:]]
+        for sl in proj.get("slots", []):
+            ev = sl.get("event") or ""
+            if ev.startswith("drop@"): ts.append(sl["start"] + int(ev.split("@")[1]) * a["bar"])
+    ts = sorted(set(round(t, 3) for t in ts + parse_times(lk.get("glitch_times"))))
+    return grid, ts
+def _en_grid(off, per, d, every=1, phase=0):
+    return f"lt(mod(t+{off + phase * per:.4f},{per * every:.4f}),{d:.3f})"
+def glitch_filters(look, W, H, cur, events, preview=False):
+    """Сбой картинки: сдвиг RGB + вспышка на каждом событии, пиксельные блоки на каждом 3-м, «разрыв» полосы на каждом 2-м."""
+    lk = look or {}; pw = min(max(int(lk.get("glitch_power") or 2), 1), 3); d = GLITCH_D[pw]; grid, ts = events
+    if preview: E = Ep = Et = "1"
+    else:
+        lst = lambda sel: "+".join(f"between(t,{t:.3f},{t + d:.3f})" for k, t in enumerate(ts) if sel(k))
+        def comb(g, l): return "+".join(x for x in (g, l) if x) or "0"
+        E = comb(_en_grid(grid[0], grid[1], d) if grid else "", lst(lambda k: True))
+        Ep = comb(_en_grid(grid[0], grid[1], d, 3) if grid else "", lst(lambda k: k % 3 == 0))
+        Et = comb(_en_grid(grid[0], grid[1], d, 2, 1) if grid else "", lst(lambda k: k % 2 == 1))
+    sh = max(int(W * {1: 0.006, 2: 0.012, 3: 0.02}[pw]), 2); px = {1: 12, 2: 20, 3: 32}[pw]; tear = int(W * {1: 0.02, 2: 0.045, 3: 0.08}[pw])
+    yexp = "(0.18+0.55*abs(sin(t*7.31)))"
+    g = [f"{cur}split=3[gx0][gx1][gx2]",
+         f"[gx1]scale=trunc(iw/{px}/2)*2:trunc(ih/{px}/2)*2:flags=neighbor,scale={W}:{H}:flags=neighbor[gxp]",
+         f"[gx2]crop=iw:ih/8:0:ih*{yexp}[gxt]",
+         f"[gx0][gxp]overlay=0:0:enable='{Ep}'[gxa]",
+         f"[gxa][gxt]overlay=x={tear}:y=main_h*{yexp}:enable='{Et}'[gxb]",
+         f"[gxb]rgbashift=rh=-{sh}:bh={sh}:gv={max(sh // 2, 1)}:edge=wrap:enable='{E}',eq=brightness={0.03 * pw:.2f}:contrast={1 + 0.08 * pw:.2f}:enable='{E}'[gxc]"]
+    return g, "[gxc]"
+def lyric_font(kind):
+    if kind == "mono":
+        for pth in ([os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", f) for f in ("consola.ttf", "lucon.ttf", "cour.ttf")] +
+                    ["/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/System/Library/Fonts/Menlo.ttc"]):
+            if os.path.exists(pth): return pth
+    return credit_font()
+LYR_COLORS = {"cyan": ("0xE8FBFF", "0x35C8FF@0.55"), "white": ("white", "black@0.6"), "pink": ("0xFFE6F2", "0xFF5FA8@0.55")}
+LYR_POS = [(0.07, 0.12), (0.58, 0.78), (0.09, 0.72), (0.55, 0.15), (0.30, 0.86), (0.06, 0.42), (0.60, 0.45)]
+def lyric_lines(proj, song):
+    stc = song_structure(song)
+    if not stc: return []
+    return [{"t0": l["t0"], "t1": l["t1"], "text": l["text"]} for l in stc["lines"] if not l.get("backing") and l.get("t1", 0) > l.get("t0", 0)]
+def lyric_filters(look, W, H, cur, lines, workdir):
+    """drawtext на каждую строку: появление 0.25 с, держится до конца строки, гаснет 0.6 с. Текст из файлов (без экранирования)."""
+    lk = look or {}; font = lyric_font(lk.get("lyrics_font") or "sans")
+    if not font: raise RuntimeError(tx("Живой текст: не найден шрифт"))
+    shutil.copy(font, os.path.join(workdir, "lyr_font" + os.path.splitext(font)[1])); ff = "lyr_font" + os.path.splitext(font)[1]
+    mode = lk.get("lyrics") or "float"; fc, bc = LYR_COLORS.get(lk.get("lyrics_color") or "cyan", LYR_COLORS["cyan"])
+    fs = int((W if W < H else H) * (0.055 if mode == "bottom" else 0.048) * (1.25 if W < H else 1)); bw = max(2, fs // 14); fi, fo = 0.25, 0.6
+    flt = []
+    for k, l in enumerate(lines):
+        txt = l["text"].strip()
+        if len(txt) * 0.56 * fs > 0.78 * W and " " in txt:            # длинная строка -> в две
+            mid = len(txt) // 2; cut = min((i for i, c in enumerate(txt) if c == " "), key=lambda i: abs(i - mid)); txt = txt[:cut] + "\n" + txt[cut + 1:]
+        fn = f"lyr_{k:03d}.txt"
+        with open(os.path.join(workdir, fn), "w", encoding="utf-8") as f: f.write(txt)
+        a, b = l["t0"] - 0.1, l["t1"]
+        alpha = f"'if(lt(t,{a:.3f}),0,if(lt(t,{a + fi:.3f}),(t-{a:.3f})/{fi},if(lt(t,{b:.3f}),1,if(lt(t,{b + fo:.3f}),1-(t-{b:.3f})/{fo},0))))'"
+        if mode == "bottom": x, y = "(w-text_w)/2", "h*0.80-text_h/2"
+        else:
+            xf, yf = LYR_POS[k % len(LYR_POS)]
+            x = f"'min(max({xf}*w+0.012*w*sin(t*0.6+{k}),0.03*w),w-text_w-0.03*w)'"; y = f"'min({yf}*h+0.01*h*cos(t*0.5+{k}),h-text_h-0.04*h)'"
+        flt.append(f"drawtext=fontfile={ff}:textfile={fn}:expansion=none:fontsize={fs}:fontcolor={fc}:borderw={bw}:bordercolor={bc}:line_spacing={fs // 4}"
+                   f":x={x}:y={y}:alpha={alpha}:enable='between(t,{a:.3f},{b + fo:.3f})'")
+    if not flt: return [], cur
+    return [f"{cur}{','.join(flt)}[lyx]"], "[lyx]"
+def look_fx(look, proj, song, rep=None):
+    """Что нужно графу полировки из песни: события глитчей и строки текста."""
+    lk = look or {}; fx = {}
+    if (lk.get("glitch") or "off") != "off" or (lk.get("glitch_times") or "").strip():
+        fx["glitch"] = glitch_events(lk, proj, song, rep)
+        if rep is not None:
+            g, ts = fx["glitch"]; n = (len(ts) + (int(song["analysis"]["duration"] / g[1]) if g else 0))
+            rep.append(tx("Глитчи: примерно {0} сбоев", n))
+    if (lk.get("lyrics") or "off") != "off":
+        fx["lines"] = lyric_lines(proj, song)
+        if rep is not None: rep.append(tx("Живой текст: строк {0}", len(fx["lines"])) if fx["lines"] else tx("Живой текст: у песни нет размеченного текста (Библиотека → Музыка → Разметить по времени), пропускаю"))
+    return fx
+def look_graph(look, W, H, workdir, card=None, fx=None, preview=False):
+    """Граф фильтров ffmpeg [0:v] -> [v]: цвет (пресет и/или LUT, с силой) -> резкость -> зерно -> виньетка -> полосы -> проявление -> плашка.
+    LUT копируется в рабочую папку (имя без пути: Windows-пути в фильтрах ffmpeg капризные)."""
+    lk = look or {}; g = []; cur = "[0:v]"
+    lut = (lk.get("lut") or "").strip().strip('"')
+    if lut:
+        if not os.path.isfile(lut): raise RuntimeError(tx("Файл LUT не найден: ") + lut)
+        shutil.copy(lut, os.path.join(workdir, "look.cube"))
+    color = ",".join(x for x in [LOOKS.get(lk.get("preset") or "none", ""), "lut3d=file=look.cube" if lut else ""] if x)
+    k = min(max(float(lk.get("strength") if lk.get("strength") not in (None, "") else 100), 0), 100) / 100.0
+    if color and k > 0:
+        if k < 0.995: g += [f"{cur}split[lo][lc]", f"[lc]{color}[lg]", f"[lg][lo]blend=all_mode=normal:all_opacity={k:.3f}[c1]"]
+        else: g.append(f"{cur}{color}[c1]")
+        cur = "[c1]"
+    rest = []
+    if lk.get("sharpen"): rest.append("unsharp=5:5:0.6:5:5:0")
+    fx = fx or {}
+    if fx.get("lines") or fx.get("glitch"):                    # 5.2: живой текст, затем глитч (сбой задевает и текст)
+        if rest: g.append(f"{cur}{','.join(rest)}[sh]"); cur = "[sh]"; rest = []
+        if fx.get("lines"): gg, cur = lyric_filters(lk, W, H, cur, fx["lines"], workdir); g += gg
+        if fx.get("glitch"): gg, cur = glitch_filters(lk, W, H, cur, fx["glitch"], preview); g += gg
+    gr = int(lk.get("grain") or 0)
+    if gr > 0: rest.append(f"noise=c0s={min(gr, 40)}:c0f=t+u")
+    if lk.get("vignette"): rest.append("vignette=angle=PI/5")
+    if lk.get("letterbox") and W > H:
+        bar = int((H - W / 2.39) / 2)
+        if bar >= 2: rest.append(f"drawbox=x=0:y=0:w=iw:h={bar}:color=black:t=fill,drawbox=x=0:y=ih-{bar}:w=iw:h={bar}:color=black:t=fill")
+    fi = float(lk.get("fade_in") or 0)
+    if fi > 0: rest.append(f"fade=t=in:st=0:d={fi:.2f}")
+    if card: rest.append(card)
+    if not g and not rest: return None
+    g.append(f"{cur}{','.join(rest) or 'null'}[v]")
+    return ";".join(g)
+
+_FFV = {}
+def ffmpeg_major():
+    if "v" not in _FFV:
+        try:
+            out = subprocess.run([tool("ffmpeg"), "-hide_banner", "-version"], capture_output=True, text=True).stdout
+            m_ = re.search(r"ffmpeg version n?(\d+)\.", out); _FFV["v"] = int(m_.group(1)) if m_ else 99   # git-сборки без номера — новые
+        except Exception: _FFV["v"] = 99
+    return _FFV["v"]
+def fc_args(gph, workdir, alt=False):
+    """Граф фильтров: короткий — в командной строке, длинный (живой текст, много глитчей) — из файла: у Windows лимит длины команды.
+    ffmpeg 7+: -/filter_complex файл; старее: -filter_complex_script файл (alt — попробовать другой вариант)."""
+    if len(gph) < 6000: return ["-filter_complex", gph]
+    with open(os.path.join(workdir, "look_graph.txt"), "w", encoding="utf-8") as f: f.write(gph)
+    new = ffmpeg_major() >= 7
+    return ["-/filter_complex" if new != alt else "-filter_complex_script", "look_graph.txt"]
+def look_still(src_img, look, out_dir, sample_line=None):
+    """Кадр до/после для предпросмотра полировки: два jpg в out_dir."""
+    W = H = None
+    r = subprocess.run([tool("ffprobe"), "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "json", src_img], capture_output=True, text=True)
+    try: st0 = json.loads(r.stdout)["streams"][0]; W, H = int(st0["width"]), int(st0["height"])
+    except Exception: raise RuntimeError(tx("Не удалось прочитать кадр: ") + (r.stderr or "")[-300:])
+    before, after = os.path.join(out_dir, "before.jpg"), os.path.join(out_dir, "after.jpg")
+    sc = "scale='min(720,iw)':-2"
+    r = subprocess.run([tool("ffmpeg"), "-y", "-v", "error", "-i", src_img, "-vf", sc, "-frames:v", "1", "-q:v", "3", before], capture_output=True, text=True, cwd=out_dir)
+    if r.returncode: raise RuntimeError("ffmpeg: " + r.stderr[-300:])
+    lk = look or {}; fx = {}
+    if (lk.get("glitch") or "off") != "off" or (lk.get("glitch_times") or "").strip(): fx["glitch"] = (None, [])          # в предпросмотре сбой включён на весь кадр
+    if (lk.get("lyrics") or "off") != "off": fx["lines"] = [{"t0": 0.0, "t1": 30.0, "text": sample_line or "This is how the lyrics will look"}]
+    gph = look_graph(dict(lk, fade_in=0), W, H, out_dir, fx=fx, preview=True) or "[0:v]null[v]"
+    r = subprocess.run([tool("ffmpeg"), "-y", "-v", "error", "-loop", "1", "-i", src_img, "-filter_complex", gph + ";[v]" + sc + "[o]", "-map", "[o]", "-frames:v", "1", "-q:v", "3", after],
+                       capture_output=True, text=True, cwd=out_dir)
+    if r.returncode: raise RuntimeError(tx("Полировка: ffmpeg не принял фильтры: ") + r.stderr[-400:])
+    return before, after
+
+def r_look_preview(d):
+    p = migrate_project(d["project"])
+    if not tool("ffmpeg"): raise ValueError(tx("Не найден ffmpeg/ffprobe: добавьте в PATH или укажите путь в настройках"))
+    tmp = tempfile.mkdtemp(prefix="lily_look_"); src = None; where = ""
+    try:
+        order = sorted(p.get("slots", []), key=lambda s: (s["n"] != int(d.get("n") or 0), s["n"]))
+        for sl in order:
+            tk = pick_take(sl)
+            if tk and tk.get("clip_local") and os.path.exists(os.path.join(DATA, tk["clip_local"])):
+                vid = os.path.join(DATA, tk["clip_local"]); dur = probe(vid)["dur"] or 1.0; src = os.path.join(tmp, "src.png")
+                subprocess.run([tool("ffmpeg"), "-y", "-v", "error", "-ss", f"{dur * 0.5:.3f}", "-i", vid, "-frames:v", "1", src], capture_output=True)
+                where = tx("клип {0}, дубль {1}", sl["n"], tk["id"]); break
+        if not src or not os.path.exists(src):                     # клипов ещё нет: картинка сцены или персонажа
+            sc = find("scenes", p.get("scene_id")); ch = next((m["char"] for m in members(p) if m["char"].get("img_main")), None)
+            if sc and sc.get("img"): src = file_path("scenes", sc["img"]); where = tx("картинка сцены (клипов ещё нет)")
+            elif ch: src = file_path("chars", ch["img_main"]); where = tx("картинка персонажа (клипов ещё нет)")
+            else: raise ValueError(tx("Нет кадра для предпросмотра: ни готовых клипов, ни картинок"))
+        song = find("songs", p.get("song_id")); ll = lyric_lines(p, song) if song else []
+        b, a = look_still(src, p.get("look"), tmp, ll[len(ll) // 2]["text"] if ll else None)
+        enc = lambda f: "data:image/jpeg;base64," + base64.b64encode(open(f, "rb").read()).decode()
+        return {"before": enc(b), "after": enc(a), "where": where}
+    finally: shutil.rmtree(tmp, ignore_errors=True)
+
 def stitch_project(pid):
     proj = find("projects", pid); st = DB["settings"]
     if not proj: raise RuntimeError(tx("Нет такого проекта"))
@@ -1032,7 +2126,15 @@ def stitch_project(pid):
         tk = pick_take(s)
         if not tk.get("clip_local") or not os.path.exists(os.path.join(DATA, tk["clip_local"])):
             log(tx("Скачиваю клип {0} (дубль {1}) из ComfyUI...", f"{s['n']:02d}", tk['id'])); find_host(wait=True); download_clip(proj, s, tk); save_db()
-    info = [probe(os.path.join(DATA, pick_take(s)["clip_local"])) for s in slots]
+    srcs = []; lock_rep = []
+    for s in slots:                                                   # 5.2: «камера на голове» — стабилизированная копия вместо клипа
+        p0 = os.path.join(DATA, pick_take(s)["clip_local"])
+        if slot_headlock(proj, song, s):
+            try: p0 = headlock_clip(proj, s, pick_take(s), lock_rep)
+            except Exception as e: lock_rep.append(tx("  клип {0}: камера на голове не получилась: {1}", f"{s['n']:02d}", e))
+        srcs.append(p0)
+    if lock_rep: save_db()
+    info = [probe(x) for x in srcs]
     fpsF = info[0]["fps"]; fps = float(fpsF); W, Hh = info[0]["w"], info[0]["h"]
     ci = clip_info(proj, song); slot_len = ci["slot"]; total_slots = len(a["energy"]) // ci["bars"]
     full = len(slots) == total_slots
@@ -1040,12 +2142,14 @@ def stitch_project(pid):
     B = [0] + [int(round(s["start"] * fps)) for s in slots[1:]] + [int(round(t_end * fps))]
     lead = int(round(slots[0]["start"] * fps)); fade = float(st.get("fade_out") or 0)
     rep = [tx("Таймлайн: {0} клипов, fps {1}, итог {2} с ({3} кадров); песня {4} с", len(slots), f"{fps:g}", f"{t_end:.2f}", B[-1], f"{a['duration']:.2f}")]
+    if lock_rep: rep += [tx("Камера на голове:")] + lock_rep
     segs = []; meta = []
     tf = int(st.get("transition_frames") if st.get("transition_frames") is not None else 4)   # 0 = жёсткие склейки
     for i, s in enumerate(slots):
         F = B[i + 1] - B[i]; clip_frames = info[i]["frames"]; need = F - (lead if i == 0 else 0)
         hold = need - clip_frames
         flag = "" if abs(clip_frames - ci["frames"]) <= 1 and info[i]["fps"] == fpsF else tx("  ← длина/частота кадров отличается от ожидаемой ({0} кадра)!", ci['frames'])
+        if pick_take(s).get("quality") == "draft": flag += tx("  (черновик)")
         rep.append(tx("  клип {0} (дубль {1}): {2} кадров, слот {3} кадров, {4} кадров{5}", f"{s['n']:02d}", pick_take(s)['id'], clip_frames, F, tx("удержание последнего кадра ") + str(hold) if hold > 0 else tx("обрезка ") + str(-hold), flag))
         pre = [f"fps={fpsF}"]
         if st.get("clean_first_frame") is not False:   # null из интерфейса = включено   # H3 иногда кладёт в нулевой кадр склейку референсов — заменяем его первым кадром
@@ -1054,7 +2158,7 @@ def stitch_project(pid):
         if (info[i]["w"], info[i]["h"]) != (W, Hh): pre.append(scale)
         post = [f"tpad=start={lead if i == 0 else 0}:start_mode=clone:stop={max(F, 1)}:stop_mode=clone", "setsar=1"]
         if i == len(slots) - 1 and fade > 0: post.append(f"fade=t=out:st={max(F / fps - fade, 0):.3f}:d={fade}")
-        seg = os.path.join(d, f"seg_{s['n']:02d}.mp4"); src = os.path.join(DATA, pick_take(s)["clip_local"])
+        seg = os.path.join(d, f"seg_{s['n']:02d}.mp4"); src = srcs[i]
         ov = overlay_spec(s)
         if ov:   # двойная экспозиция: второй дубль проявляется поверх выбранного на отрезке [from, to]
             otk = ov["take"]; osrc = os.path.join(DATA, otk["clip_local"]); op = ov["opacity"]; fd = ov["fade"]; a0 = max(ov["from"] - fd, 0); a1 = ov["to"]
@@ -1081,20 +2185,31 @@ def stitch_project(pid):
     r = subprocess.run([tool("ffmpeg"), "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", joined], capture_output=True, text=True)
     if r.returncode: raise RuntimeError(tx("ffmpeg (склейка): ") + r.stderr[-400:])
     out = os.path.join(d, safe_name(proj["name"]) + "_final.mp4"); dur = B[-1] / fps
-    card = credit_card_filter(d, Hh, dur)
-    def final_cmd(card):
-        vc = ["-vf", card, "-c:v", "libx264", "-preset", str(st.get("preset") or "medium"), "-crf", str(st.get("crf") or 14), "-pix_fmt", "yuv420p"] if card else ["-c:v", "copy"]
-        c = [tool("ffmpeg"), "-y", "-v", "error", "-i", joined, "-i", file_path("songs", song["file"]), "-map", "0:v:0", "-map", "1:a:0"] + vc + ["-c:a", "aac", "-b:a", "256k", "-t", f"{dur:.4f}", "-movflags", "+faststart"]
-        if fade > 0: c += ["-af", f"afade=t=out:st={max(dur - fade, 0):.3f}:d={fade}"]
+    card = credit_card_filter(d, Hh, dur); look = proj.get("look") if look_active(proj.get("look")) else None
+    fin = float((look or {}).get("fade_in") or 0); fx = look_fx(look, proj, song, rep) if look else {}
+    def final_cmd(card, look, alt=False):
+        gph = look_graph(look, W, Hh, d, card, fx) if (card or look) else None
+        vc = (fc_args(gph, d, alt) + ["-map", "[v]", "-c:v", "libx264", "-preset", str(st.get("preset") or "medium"), "-crf", str(st.get("crf") or 14), "-pix_fmt", "yuv420p"]
+              if gph else ["-map", "0:v:0", "-c:v", "copy"])
+        c = [tool("ffmpeg"), "-y", "-v", "error", "-i", joined, "-i", file_path("songs", song["file"])] + vc + ["-map", "1:a:0", "-c:a", "aac", "-b:a", "256k", "-t", f"{dur:.4f}", "-movflags", "+faststart"]
+        af = ([f"afade=t=in:st=0:d={fin:.2f}"] if look and fin > 0 else []) + ([f"afade=t=out:st={max(dur - fade, 0):.3f}:d={fade}"] if fade > 0 else [])
+        if af: c += ["-af", ",".join(af)]
         return c + credit_meta_args(proj) + [out]
-    if card: log(tx("Склейка: плашка в титрах (перекодирую видео один раз)"))
-    r = subprocess.run(final_cmd(card), capture_output=True, text=True, cwd=d)
+    if card or look: log(tx("Склейка: {0} (перекодирую видео один раз)", " + ".join(([tx("полировка")] if look else []) + ([tx("плашка в титрах")] if card else []))))
+    r = subprocess.run(final_cmd(card, look), capture_output=True, text=True, cwd=d)
+    if r.returncode and re.search(r"Unrecognized option|Option not found|filter_complex_script", r.stderr or ""):    # другой ffmpeg: граф из файла другой опцией
+        r = subprocess.run(final_cmd(card, look, alt=True), capture_output=True, text=True, cwd=d)
     if r.returncode and card:
         log(tx("Плашка в титрах не получилась (ffmpeg без drawtext/шрифта?), собираю без неё: ") + r.stderr[-200:]); card = None
-        r = subprocess.run(final_cmd(None), capture_output=True, text=True, cwd=d)
+        r = subprocess.run(final_cmd(None, look), capture_output=True, text=True, cwd=d)
+    if r.returncode and look:
+        log(tx("Полировка не получилась, собираю без неё: ") + r.stderr[-300:]); rep.append(tx("Полировка: не применилась (подробности в журнале)")); look = None
+        r = subprocess.run(final_cmd(card, None), capture_output=True, text=True, cwd=d)
     if r.returncode: raise RuntimeError(tx("ffmpeg (звук): ") + r.stderr[-400:])
+    if look: rep.append(tx("Полировка: {0}", look_summary(look)))
     if st.get("credit_meta") is not False: rep.append(tx("Подпись: метаданные Lily Cut записаны") + (tx(" + плашка в титрах") if card else ""))
-    for p in segs + [lst, joined, os.path.join(d, "credit_font.ttf"), os.path.join(d, "credit_text.txt")]:
+    for p in segs + [lst, joined, os.path.join(d, "credit_font.ttf"), os.path.join(d, "credit_text.txt"), os.path.join(d, "look.cube"), os.path.join(d, "look_graph.txt")] + \
+             [os.path.join(d, f) for f in os.listdir(d) if re.match(r"lyr_(\d{3}\.txt|font\.\w+)$", f)]:
         try: os.remove(p)
         except OSError: pass
     mark_video(out, rep)
@@ -1119,39 +2234,67 @@ def render_worker(pid):
         wf0 = json.load(open(st["workflow_api"], encoding="utf-8"))
         migrate_project(proj); song = find("songs", proj["song_id"]); refs = build_refs(proj)
         if not refs: raise RuntimeError(tx("В проекте нет участников"))
-        if len(refs) > 9: raise RuntimeError(tx("Слишком много референсов ({0}): H3 принимает до 9. Уберите картинки лиц или участников.", len(refs)))
+        slot_refs = {sl["n"]: build_refs(proj, slot_scene_id(proj, song, sl)) for sl in proj["slots"]}   # у сюжетных кадров своя сцена
+        for rr in [refs] + list(slot_refs.values()):
+            if len(rr) > 9: raise RuntimeError(tx("Слишком много референсов ({0}): H3 принимает до 9. Уберите картинки лиц или участников.", len(rr)))
+            for r in rr:
+                if not r["file"]: raise RuntimeError(tx("Нет картинки: {0}", r['label']))
         if not find_host(wait=True): raise Fatal(tx("Остановлено"))
-        names = []
-        for r in refs:
-            if not r["file"]: raise RuntimeError(tx("Нет картинки: {0}", r['label']))
-            names.append(upload_comfy(file_path(r["kind"], r["file"]), "studio_" + r["file"]))
+        up = {}
+        for r in [r for rr in [refs] + list(slot_refs.values()) for r in rr]:
+            if (r["kind"], r["file"]) not in up: up[(r["kind"], r["file"])] = upload_comfy(file_path(r["kind"], r["file"]), "studio_" + r["file"])
+        names = [up[(r["kind"], r["file"])] for r in refs]
+        slot_names = {n: [up[(r["kind"], r["file"])] for r in rr] for n, rr in slot_refs.items()}
         audio = upload_comfy(file_path("songs", song["file"]), "studio_" + song["file"])
-        log(tx("Файлы загружены в ComfyUI: {0}", names + [audio]))
+        log(tx("Файлы загружены в ComfyUI: {0}", list(up.values()) + [audio]))
         vmode = proj.get("vocal_audio") or "boost"; vaudio = audio
         if vmode != "mix" and song.get("vocal_file") and any(slot_sings(proj, song, sl) for sl in proj["slots"]):
             vp = vocal_audio_file(song, vmode); vaudio = upload_comfy(vp, "studio_" + os.path.basename(vp))
             log(tx("Звук для вокальных клипов ({0}): {1}", tx("усиленный вокал") if vmode == 'boost' else tx("только вокал"), vaudio))
-        total_todo = sum(max(target_takes(proj, sl) - len(sl.get("takes", [])), 0) for sl in proj["slots"]); done_now = 0; JOB["take_times"] = []
+        mode = proj.get("render_mode") or ""; fin_todo = lambda: [sl for sl in proj["slots"] if sl.get("finalize")]
+        if mode in ("draft", "final") and not draft_flags(wf0): raise Fatal(tx("В workflow нет переключателя черновика (нода Boolean со словом «ЧЕРНОВИК» или «draft» в названии): режим «черновик / чистовик» недоступен"))
+        save_lat = mode == "draft" and bool(latent_tap(wf0)) and comfy_has(CKPT_SAVE)
+        if mode == "draft": log(tx("Черновик: только проход 1 (движение). ") + (tx("Латент сохраняется: чистовик досчитает только детали.") if save_lat else tx("Ноды T8 для сохранения латента не найдены: чистовик пересчитает клип целиком с тем же seed.")))
+        left_all = lambda: sum(max(target_takes(proj, sl) - len(sl.get("takes", [])), 0) for sl in proj["slots"]) + len(fin_todo())
+        total_todo = left_all(); done_now = 0; JOB["take_times"] = []
         if total_todo: log(tx("К рендеру: {0} дублей ({1} клипов)", total_todo, len(proj['slots'])))
         while not JOB["stop"]:
             need = [(len(sl.get("takes", [])), sl["n"], sl) for sl in proj["slots"] if len(sl.get("takes", [])) < target_takes(proj, sl)]
-            if not need: break
-            slot = min(need, key=lambda x: (x[0], x[1]))[2]           # сначала у всех по первому дублю, потом по второму и т.д.
+            src = None
+            if need: slot = min(need, key=lambda x: (x[0], x[1]))[2]   # сначала у всех по первому дублю, потом по второму и т.д.
+            else:                                                    # затем чистовики из выбранных черновиков
+                fl = fin_todo()
+                if not fl: break
+                slot = fl[0]; src = next((t for t in slot.get("takes", []) if t["id"] == slot["finalize"]), None)
+                if not src: slot.pop("finalize", None); save_db(); continue
             with LOCK: JOB["current"] = slot["n"]
             prompt = compose(proj, slot); tid = max([t["id"] for t in slot.get("takes", [])] + [0]) + 1; t_start = time.time()
             for attempt in range(1, int(st["max_attempts"]) + 1):
                 try:
                     sings = slot_sings(proj, song, slot)
-                    seed = random.randint(0, 2**53); wf = patch_workflow(wf0, proj, slot, prompt, names, vaudio if sings else audio, take=tid, seed=seed)
-                    log(tx("Клип {0}, дубль {1}: отправка (старт трека {2} с){3}", f"{slot['n']:02d}", tid, slot['start'], tx(" 🎤 поёт") if sings else ''))
-                    files = run_prompt(wf); take = {"id": tid, "files": files, "seed": seed, "clip_local": None, "thumbs": [], "time": now()}
+                    if src:                                          # чистовик: seed черновика; латент черновика (если есть), при повторе — без него
+                        seed = src["seed"] if src.get("seed") is not None else random.randint(0, 2**53); q = "final"
+                        lat = src.get("latent") if attempt == 1 and src.get("latent") and latent_tap(wf0) and comfy_has(CKPT_LOAD) else None
+                    else: seed, q, lat = random.randint(0, 2**53), (mode or None), None
+                    wf = patch_workflow(wf0, proj, slot, prompt, slot_names.get(slot["n"], names), vaudio if sings else audio, take=tid, seed=seed,
+                                        mode=q, latent=lat, save_latent=save_lat and not src)
+                    log(tx("Клип {0}, дубль {1}: отправка (старт трека {2} с){3}", f"{slot['n']:02d}", tid, slot['start'], tx(" 🎤 поёт") if sings else '')
+                        + ((tx(" · чистовик из черновика {0}", src["id"]) + (tx(" (латент черновика)") if lat else tx(" (тот же seed, целиком)"))) if src else (tx(" · черновик") if q == "draft" else "")))
+                    texts = {}; files = run_prompt(wf, texts); take = {"id": tid, "files": files, "seed": seed, "clip_local": None, "thumbs": [], "time": now()}
+                    if q: take["quality"] = q
+                    if src: take["from_draft"] = src["id"]
+                    if save_lat and not src:
+                        lp = latent_from_texts(texts)
+                        if lp: take["latent"] = lp
+                        else: log(tx("Клип {0}: латент черновика не сохранился (чистовик пересчитает клип целиком)", f"{slot['n']:02d}"))
                     slot.setdefault("takes", []).append(take); slot["done"] = True
-                    if not slot.get("pick"): slot["pick"] = tid
+                    if not slot.get("pick") or src: slot["pick"] = tid
+                    if src: slot.pop("finalize", None)
                     save_db(); log(tx("Клип {0}, дубль {1} готов: {2}", f"{slot['n']:02d}", tid, files))
                     try: download_clip(proj, slot, take); save_db()
                     except Exception as e: log(tx("Клип {0}: не удалось скачать копию ({1}); попробую при склейке", f"{slot['n']:02d}", e))
                     JOB["take_times"].append(time.time() - t_start); done_now += 1
-                    left = max(sum(max(target_takes(proj, sl) - len(sl.get("takes", [])), 0) for sl in proj["slots"]), 0)
+                    left = max(left_all(), 0)
                     eta = (sum(JOB["take_times"]) / len(JOB["take_times"])) * left
                     th = [os.path.join(DATA, x) for x in take.get("thumbs", [])]
                     notify("clip", tx("Клип {0}, дубль {1} готов ({2}/{3}). Осталось {4}, примерно {5}.", f"{slot['n']:02d}", tid, done_now, total_todo, left, human(eta)) if left else tx("Клип {0}, дубль {1} готов — это был последний.", f"{slot['n']:02d}", tid), th[1] if len(th) > 1 else None)
@@ -1170,8 +2313,10 @@ def render_worker(pid):
             log(tx("Дубли готовы: выберите лучшие и нажмите «Склеить видео».")); notify("done", tx("Проект «{0}»: все дубли готовы ({1} за этот запуск). Откройте Lily Cut, выберите лучшие дубли и склейте видео.", proj['name'], done_now))
         elif proj["status"] == "done" and st.get("auto_stitch"):
             log(tx("Автосклейка..."))
+            with LOCK: JOB["status"] = "stitching"                   # иначе ручная склейка или новый рендер запустятся поверх
             try: stitch_project(pid); notify("done", tx("Проект «{0}»: все клипы готовы и склеены: {1}", proj['name'], proj.get('final')))
             except Exception as e: log(tx("ОШИБКА склейки: ") + str(e)); notify("error", tx("Ошибка склейки: ") + str(e))
+            with LOCK: JOB["status"] = proj["status"]
         elif proj["status"] == "done": notify("done", tx("Проект «{0}»: все клипы готовы.", proj['name']))
     except Exception as e:
         log(tx("ОШИБКА: ") + str(e)); notify("error", tx("Ошибка рендера: {0}", e)); proj = find("projects", pid)
@@ -1180,6 +2325,7 @@ def render_worker(pid):
 
 def start_render(pid):
     if JOB["status"] == "running": raise RuntimeError(tx("Рендер уже идёт"))
+    if JOB["status"] == "stitching": raise RuntimeError(tx("Подождите: сейчас идёт рендер или склейка"))
     proj = find("projects", pid)
     if not proj: raise RuntimeError(tx("Нет такого проекта"))
     if not DB["settings"]["workflow_api"] or not os.path.exists(DB["settings"]["workflow_api"]): raise RuntimeError(tx("Укажите workflow_api.json в настройках"))
@@ -1208,7 +2354,7 @@ class H(BaseHTTPRequestHandler):
         if p == "/api/state":
             with LOCK:
                 return self.send_json({"characters": DB["characters"], "instruments": DB["instruments"], "scenes": DB["scenes"], "songs": DB["songs"], "projects": DB["projects"],
-                    "settings": DB["settings"], "langs": LANGS, "version": LILYCUT_VERSION, "templates": [{k: t[k] for k in ("id", "title", "energy", "event", "mode", "risk", "start", "end", "requires", "members", "group_ok", "vocal", "min_singers")} for t in TEMPLATES],
+                    "settings": DB["settings"], "langs": LANGS, "version": LILYCUT_VERSION, "templates": [{k: t[k] for k in ("id", "title", "energy", "event", "mode", "risk", "start", "end", "requires", "members", "group_ok", "vocal", "min_singers") } | {"closeup": bool(t.get("closeup")), "sing_ok": bool(t.get("sing_ok")), "headlock": bool(t.get("headlock"))} for t in TEMPLATES],
                     "job": {**{k: JOB[k] for k in ("project", "status", "current")}, "eta_s": job_eta()}, "log": JOB["log"][-60:]})
         mr = re.match(r"^/files/renders/([^/]+)/([^/]+)$", p)
         if mr and os.path.exists(os.path.join(DATA, "renders", os.path.basename(mr.group(1)), os.path.basename(mr.group(2)))):
@@ -1248,6 +2394,10 @@ def r_upload(d):
     fn = save_file(folder, d["filename"], d["data"])
     with LOCK: find(kind, id_)[field] = fn; save_db()
     return {"file": fn}
+def r_cast_upload(d):
+    """5.2: картинка образа участника для проекта (папка chars). Проект сохраняет имя файла в cast[i].look_img."""
+    if not str(d.get("filename") or "").lower().endswith((".png", ".jpg", ".jpeg", ".webp")): raise ValueError(tx("Нужна картинка png, jpg или webp"))
+    return {"file": save_file("chars", d["filename"], d["data"])}
 def r_song_add(d):
     fn = save_file("songs", d["filename"], d["data"]); s = {"id": uuid.uuid4().hex[:8], "name": d.get("name") or d["filename"], "file": fn, "analysis": None}
     with LOCK: DB["songs"].append(s); save_db()
@@ -1255,7 +2405,7 @@ def r_song_add(d):
 def r_song_analyze(d):
     s = find("songs", d["id"]); a = analyze(file_path("songs", s["file"]), bpm=d.get("bpm") or None, t_first=d.get("t_first") if d.get("t_first") not in (None, "") else None)
     if s.get("vocal_file") and os.path.exists(file_path("songs", s["vocal_file"])): a.update(vocal_activity(file_path("songs", s["vocal_file"]), a))
-    with LOCK: s["analysis"] = a; save_db()
+    with LOCK: s["analysis"] = a; restructure(s); save_db()
     return s
 def r_song_vocals(d):
     """Вокальная дорожка песни: загрузить файл (data), выделить Demucs (demucs=true) или убрать (remove=true). Затем активность по долям."""
@@ -1275,7 +2425,42 @@ def r_song_vocals(d):
     with LOCK: s["vocal_file"] = fn; save_db()
     if not s.get("analysis"): return dict(s, note=tx("Вокал сохранён. Теперь нажмите «Анализировать» у песни: активность вокала посчитается вместе с тактами."))
     va = vocal_activity(file_path("songs", fn), s["analysis"])
-    with LOCK: s["analysis"].update(va); save_db()
+    with LOCK: s["analysis"].update(va); restructure(s); save_db()
+    return s
+def restructure(song):
+    """Текст песни уже размечен: после нового анализа/вокала пересчитать время секций тем же способом."""
+    stc = song.get("structure")
+    if stc and stc.get("timed") and song.get("lyrics_text"): song["structure"] = build_structure(song, stc.get("method") or "auto")
+def r_song_lyrics(d):
+    """Текст песни с тегами: сохранить (text) и/или разметить по времени (align: auto | whisper | vocal)."""
+    s = find("songs", d["id"])
+    if not s: raise ValueError(tx("Нет такого трека"))
+    if "text" in d and (d.get("text") or "") != (s.get("lyrics_text") or ""):
+        with LOCK: s["lyrics_text"] = d.get("text") or ""; s.pop("lyrics_fix", None); s["structure"] = build_structure(s, "none"); save_db()
+    al = d.get("align")
+    if al:
+        if not (s.get("lyrics_text") or "").strip(): raise ValueError(tx("Сначала вставьте текст песни"))
+        if not s.get("analysis"): raise ValueError(tx("Сначала проанализируйте песню"))
+        if al == "whisper" and (d.get("refresh") or not s.get("words")):
+            src = file_path("songs", s["vocal_file"]) if s.get("vocal_file") else file_path("songs", s["file"])
+            words = transcribe_words(src)
+            with LOCK: s["words"] = words; save_db()
+        if al == "vocal" and not (s["analysis"] or {}).get("vocal_beats"): raise ValueError(tx("Для разметки по вокалу нужна вокальная дорожка (блок «🎤 Вокальная дорожка» выше)"))
+        stc = build_structure(s, al)
+        if not stc["timed"]: raise ValueError(tx("Не получилось разметить: нет слов Whisper и нет вокальной дорожки"))
+        with LOCK: s["structure"] = stc; save_db()
+        log(tx("Текст песни «{0}»: строк {1}, секций {2}, разметка: {3}{4}", s["name"], len(stc["lines"]), len(stc["sections"]), stc["method"], tx(", совпало слов {0}%", int(stc["match"] * 100)) if stc["method"] == "whisper" else ""))
+    elif "text" in d and not s.get("structure"):
+        with LOCK: s["structure"] = build_structure(s, "none"); save_db()
+    return s
+def r_song_lyrics_fix(d):
+    """Ручная правка начала строки (t0 в секундах песни; пусто — убрать правку)."""
+    s = find("songs", d["id"]); stc = (s or {}).get("structure")
+    if not stc or not stc.get("timed"): raise ValueError(tx("Сначала разметьте текст по времени"))
+    k = str(int(d["line"])); fx = dict(s.get("lyrics_fix") or {})
+    if d.get("t0") in (None, ""): fx.pop(k, None)
+    else: fx[k] = round(float(d["t0"]), 2)
+    with LOCK: s["lyrics_fix"] = fx; s["structure"] = build_structure(s, stc.get("method") or "auto"); save_db()
     return s
 def r_song_delete(d):
     with LOCK: DB["songs"][:] = [x for x in DB["songs"] if x["id"] != d["id"]]; save_db()
@@ -1284,17 +2469,23 @@ def r_plan(d):
     if not members(p): raise ValueError(tx("Добавьте хотя бы одного участника (персонаж + инструмент)"))
     if not song or not song.get("analysis"): raise ValueError(tx("Сначала проанализируйте песню"))
     p["bars"] = int(p.get("bars") or 4); p["plan_id"] = uuid.uuid4().hex[:8]
-    slots = build_slots(song, p["bars"]); auto_pick(slots, p, int(p.get("seed") or 1)); p["slots"] = slots
+    slots = build_slots(song, p["bars"]); auto_pick(slots, p, int(p.get("seed") or 1)); apply_story(p, song, slots); p["slots"] = slots
     for s in slots: s["prompt"] = compose(p, s)
     annotate_vocals(p, slots)
     return {"slots": slots, "refs": build_refs(p), "plan_id": p["plan_id"], "bars": p["bars"]}
 def annotate_vocals(p, slots):
     """Для интерфейса: вокал в клипе и кто поёт (с учётом авто-режима)."""
-    ms = members(p); song = find("songs", p.get("song_id")); q = dict(p, slots=slots)
+    ms = members(p); song = find("songs", p.get("song_id")); q = dict(p, slots=slots); show_sec = bool(song_structure(song) or story_on(p))
     for s in slots:
-        v = slot_vox(q, song, s); sing, whole = active_singers(q, s, ms, v, song); tpl = TPL.get(s.get("template"))
-        if not sing and tpl and tpl.get("vocal") and singer_idx(ms) and str(s.get("singer") or "") != "none": sing, whole = singer_idx(ms)[:1], True
+        v = slot_vox(q, song, s); sing, whole, parts = sing_plan(q, s, ms, v, song); tpl = TPL.get(s.get("template"))
+        if not sing and tpl and tpl.get("vocal") and singer_idx(ms) and str(s.get("singer") or "") != "none": sing, whole, parts = singer_idx(ms)[:1], True, None
+        if tpl and tpl["mode"] == "story":                        # в сюжетном кадре поют только те, кто в кадре (и если в раскадровке sing)
+            key, _ = slot_section(q, song, s); b = story_beat(p, key); fc = min(max(int(s.get("focus") or 1), 1), max(len(ms), 1)) - 1
+            who = story_who(p, b, ms, fc) if ms else []; sing = [i for i in sing if i in who] if b.get("sing", True) else []
         s["vox"] = dict(v, whole=whole); s["singing"] = [ms[i]["char"]["name"] for i in sing]
+        key, sec = slot_section(q, song, s) if show_sec else (None, None)
+        s["sec_name"] = sec["name"] if sec else ""
+        s["parts_view"] = [{"who": join_names([ms[i]["char"]["name"] for i in pp["who"]]), "s": pp["s"], "e": pp["e"], "text": pp["text"], "backing": pp["backing"]} for pp in parts] if parts else []
 def r_compose(d):
     p = migrate_project(d["project"]); N = max(len(members(p)), 1)
     for s in p["slots"]: s["focus"] = min(max(int(s.get("focus") or 1), 1), N); s["prompt"] = compose(p, s)
@@ -1313,7 +2504,7 @@ def r_project_save(d):
                     for sl in p["slots"]:
                         o = old.get(sl["n"])
                         if o:
-                            for k in ("takes", "pick", "done", "files", "clip_local", "want"):
+                            for k in ("takes", "pick", "done", "files", "clip_local", "want", "finalize"):
                                 if k in o: sl[k] = o[k]
                             o.clear(); o.update(sl); keep.append(o)   # тот же объект: рендер, идущий прямо сейчас, не потеряет свой дубль
                         else: keep.append(sl)
@@ -1323,7 +2514,7 @@ def r_project_save(d):
                 cur.clear(); cur.update(p)
             migrate_project(find("projects", p["id"]))
         for s in p["slots"]:
-            for k in ("prompt", "vox", "singing"): s.pop(k, None)
+            for k in ("prompt", "vox", "singing", "sec_name", "parts_view"): s.pop(k, None)
         p.setdefault("status", "draft"); save_db()
     return p
 def r_project_delete(d):
@@ -1350,7 +2541,7 @@ def r_take_delete(d):
     with LOCK:
         t = next((x for x in sl.get("takes", []) if x["id"] == tid), None)
         if t:
-            for rel in [t.get("clip_local")] + list(t.get("thumbs", [])):
+            for rel in [t.get("clip_local"), t.get("lock_local")] + list(t.get("thumbs", [])):
                 if rel:
                     try: os.remove(os.path.join(DATA, rel))
                     except OSError: pass
@@ -1361,6 +2552,20 @@ def r_take_add(d):
     proj, sl = _slot(d)
     with LOCK: sl["want"] = max(int(sl.get("want") or 0), len(sl.get("takes", [])) + 1); save_db()
     if JOB["status"] != "running": start_render(proj["id"])
+def r_finalize(d):
+    """Чистовики из выбранных черновиков: у каждого клипа, где выбран черновик без готового чистовика."""
+    proj = find("projects", d["id"])
+    if not proj: raise ValueError(tx("Нет такого проекта"))
+    if JOB["status"] == "stitching": raise RuntimeError(tx("Подождите: сейчас идёт рендер или склейка"))
+    q = []
+    with LOCK:
+        for sl in proj["slots"]:
+            tk = pick_take(sl)
+            if tk and tk.get("quality") == "draft" and not any(t.get("from_draft") == tk["id"] for t in sl.get("takes", [])): sl["finalize"] = tk["id"]; q.append(sl["n"])
+        save_db()
+    if not q: raise ValueError(tx("Нет выбранных черновиков без чистовика"))
+    if JOB["status"] != "running": start_render(proj["id"])
+    return {"queued": q}
 def r_notify_test(d):
     st = DB["settings"]
     if not (st.get("telegram_token") and st.get("telegram_chat_id")) and not st.get("discord_webhook"): raise ValueError(tx("Заполните Telegram (токен и chat id) и/или Discord webhook и сохраните настройки"))
@@ -1369,6 +2574,8 @@ def r_notify_test(d):
     return {"sent": sent}
 def r_mark_status(d):
     _TORCH_PY.clear(); return mark_status()
+def r_headlock_status(d):
+    _CV_PY.clear(); return headlock_status()
 def r_mark_detect(d):
     path = (d.get("path") or "").strip().strip('"')
     if not os.path.isfile(path): raise ValueError(tx("Файл не найден: ") + path)
@@ -1385,7 +2592,8 @@ def r_test(d):
     out = {"host": h}; wp = DB["settings"]["workflow_api"]
     if wp:
         if not os.path.exists(wp): raise ValueError(tx("Файл workflow_api.json не найден: ") + wp)
-        out["nodes"] = api_nodes(json.load(open(wp, encoding="utf-8")))
+        wf = json.load(open(wp, encoding="utf-8")); out["nodes"] = api_nodes(wf)
+        out["quality"] = {"draft_switch": draft_flags(wf), "latent_tap": latent_tap(wf), "t8_save": comfy_has(CKPT_SAVE), "t8_load": comfy_has(CKPT_LOAD)}
     return out
 # ----------------------------------------------------------------------------- автослова: Whisper по вокальной дорожке
 def transcribe_words(path):
@@ -1435,22 +2643,60 @@ def r_export(d):
     p = d["project"]; song = find("songs", p["song_id"]); a = song["analysis"]
     cast = ", ".join(f"{m['char']['name']} ({m['instr']['plays']})" for m in members(migrate_project(p)))
     L = [tx("ПЛАН: {0} | состав: {1}", p['name'], cast), tx("Песня: {0} | {1} BPM | первая доля {2} с | тактов {3} | клипов {4}", song['name'], a['bpm'], a['t_first'], a['nbars'], len(p['slots'])), ""]
-    L.append(tx("Клип | Trim start | Такты | Энергия | Событие | Шаблон | Поёт"))
+    L.append(tx("Клип | Trim start | Такты | Энергия | Событие | Шаблон | Поёт") + tx(" | Секция"))
     annotate_vocals(p, p["slots"])
-    for s in p["slots"]: L.append(f"{s['n']:>3} | {s['start']:>9.3f} | {s['bars'][0]}-{s['bars'][1]} | {s['energy']} | {s['event'] or '-'} | {s['template']} | {', '.join(s['singing']) or '-'}")
+    for s in p["slots"]: L.append(f"{s['n']:>3} | {s['start']:>9.3f} | {s['bars'][0]}-{s['bars'][1]} | {s['energy']} | {s['event'] or '-'} | {s['template']} | {', '.join(s['singing']) or '-'} | {s.get('sec_name') or '-'}")
+    if story_on(p) and (p.get("story") or {}).get("logline"): L += ["", tx("Сюжет: ") + p["story"]["logline"]]
     for s in p["slots"]: L += ["", tx("### КЛИП {0} | trim start {1} с", f"{s['n']:02d}", s['start']), tx("--- НАЧАЛО ---"), compose(p, s), tx("--- КОНЕЦ ---")]
     os.makedirs(os.path.join(DATA, "exports"), exist_ok=True); fn = os.path.join(DATA, "exports", safe_name(p["name"]) + ".txt")
     open(fn, "w", encoding="utf-8").write("\n".join(L) + "\n"); return {"file": fn}
 def r_preview(d):
     p = d["project"]; slot = p["slots"][int(d["index"])]; wp = DB["settings"]["workflow_api"]
     if not wp or not os.path.exists(wp): raise ValueError(tx("Укажите workflow_api.json в настройках"))
-    names = [f"<{r['label']}>" for r in build_refs(migrate_project(p))]
-    song = find("songs", p.get("song_id")); sings = slot_sings(migrate_project(p), song, slot)
+    song = find("songs", p.get("song_id")); names = [f"<{r['label']}>" for r in build_refs(migrate_project(p), slot_scene_id(p, song, slot))]
+    sings = slot_sings(migrate_project(p), song, slot)
     wf = patch_workflow(json.load(open(wp, encoding="utf-8")), p, slot, compose(p, slot), names, "<song: vocal mix>" if sings and (p.get("vocal_audio") or "boost") != "mix" and song.get("vocal_file") else "<song file>")
     return {"workflow": wf}
+def r_story_sections(d):
+    p = migrate_project(d["project"]); song = find("songs", p.get("song_id"))
+    if not song or not song.get("analysis"): return {"sections": [], "voices": [], "voice_map": {}, "cameras": list(CAMERAS)}
+    ms = members(p); secs = song_sections(p, song); clip = clip_info(p, song)["seconds"]; stc = song_structure(song)
+    for sc in secs: sc["clips"] = max(int(round((sc["t1"] - sc["t0"]) / clip)), 1)
+    return {"sections": secs, "voices": stc["voices"] if stc else [], "voice_map": voice_map(p, ms, song) if ms else {}, "auto_map": default_voice_map(p, ms, stc["voices"]) if (ms and stc) else {},
+            "cameras": list(CAMERAS), "from_lyrics": bool(stc)}
+def r_story_brief(d):
+    p = migrate_project(d["project"]); song = find("songs", p.get("song_id"))
+    if not song or not song.get("analysis"): raise ValueError(tx("Сначала проанализируйте песню"))
+    if not members(p): raise ValueError(tx("Добавьте хотя бы одного участника (персонаж + инструмент)"))
+    return {"brief": story_brief(p, song)}
+def r_story_import(d):
+    p = migrate_project(d["project"]); song = find("songs", p.get("song_id"))
+    return {"story": parse_storyboard(d.get("text") or "", p, song)}
+def r_story_llm(d):
+    p = migrate_project(d["project"]); song = find("songs", p.get("song_id"))
+    if not song or not song.get("analysis"): raise ValueError(tx("Сначала проанализируйте песню"))
+    return {"story": parse_storyboard(llm_storyboard(story_brief(p, song)), p, song)}
+def r_story_apply(d):
+    """Сюжет поменялся, а план уже есть: заново выбрать шаблоны только у клипов без дублей (готовые не трогаем)."""
+    p = migrate_project(d["project"]); song = find("songs", p.get("song_id"))
+    if not p.get("slots"): raise ValueError(tx("Сначала соберите план"))
+    base = build_slots(song, int(p.get("bars") or 4))
+    if len(base) != len(p["slots"]): raise ValueError(tx("План не совпадает с песней: соберите план заново"))
+    auto_pick(base, p, int(p.get("seed") or 1)); apply_story(p, song, base); changed = []
+    for sl, b in zip(p["slots"], base):
+        sl["section"] = b.get("section")
+        if sl.get("takes") or sl.get("override"): continue
+        if sl.get("template") != b["template"]: changed.append(sl["n"])
+        sl["template"] = b["template"]; sl["focus"] = b["focus"]
+    N = max(len(members(p)), 1)
+    for sl in p["slots"]: sl["focus"] = min(max(int(sl.get("focus") or 1), 1), N); sl["prompt"] = compose(p, sl)
+    annotate_vocals(p, p["slots"])
+    return {"slots": p["slots"], "changed": changed}
 ROUTES = {"/api/entity": r_entity, "/api/entity/delete": r_entity_delete, "/api/upload": r_upload, "/api/song/add": r_song_add, "/api/song/analyze": r_song_analyze, "/api/song/vocals": r_song_vocals,
           "/api/song/delete": r_song_delete, "/api/plan": r_plan, "/api/compose": r_compose, "/api/project/save": r_project_save, "/api/project/delete": r_project_delete,
-          "/api/settings": r_settings, "/api/render/start": r_start, "/api/stitch": r_stitch, "/api/take/pick": r_take_pick, "/api/take/delete": r_take_delete, "/api/take/add": r_take_add, "/api/notify/test": r_notify_test, "/api/render/stop": r_stop, "/api/mark/status": r_mark_status, "/api/mark/detect": r_mark_detect, "/api/comfy/test": r_test, "/api/export": r_export, "/api/lyrics/auto": r_lyrics_auto, "/api/preview": r_preview}
+          "/api/settings": r_settings, "/api/render/start": r_start, "/api/stitch": r_stitch, "/api/take/pick": r_take_pick, "/api/take/delete": r_take_delete, "/api/take/add": r_take_add, "/api/finalize": r_finalize, "/api/notify/test": r_notify_test, "/api/render/stop": r_stop, "/api/mark/status": r_mark_status, "/api/mark/detect": r_mark_detect, "/api/comfy/test": r_test, "/api/export": r_export, "/api/lyrics/auto": r_lyrics_auto, "/api/preview": r_preview,
+          "/api/song/lyrics": r_song_lyrics, "/api/song/lyrics/fix": r_song_lyrics_fix, "/api/story/sections": r_story_sections, "/api/story/brief": r_story_brief,
+          "/api/story/import": r_story_import, "/api/story/llm": r_story_llm, "/api/story/apply": r_story_apply, "/api/look/preview": r_look_preview, "/api/cast/upload": r_cast_upload, "/api/headlock/status": r_headlock_status}
 
 def main():
     global DB

@@ -19,11 +19,16 @@ Interface languages: English · Русский · Українська · Españ
 
 - **Music analysis** — tempo, first downbeat, bars, loudness per bar; finds drops and breakdowns.
 - **Band of up to 6 members** — every member has their own character reference and instrument (bass, guitars, keys, drums, or a vocalist with a handheld mic).
-- **Shot planning** — 55 shot templates (single, group, event-driven, vocal). Each clip is 2–5 bars; cuts inside a clip land on beats, events land on bar lines. Every prompt is editable.
+- **Shot planning** — 69 shot templates (single, group, event-driven, vocal, duets, close-ups). Each clip is 2–5 bars; cuts inside a clip land on beats, events land on bar lines. Every prompt is editable.
 - **Soloists with lip-sync** — load a vocal stem (from Suno, UVR5 or the included ComfyUI workflow) and Lily Cut knows on which beats the voice is heard. The prompt tells H3 *who* sings and *when*; outside the vocals the mouth stays closed. Several soloists: lead / in turns / together, or per clip by hand. Optional auto-lyrics with Whisper.
-- **Takes** — several takes per clip (all clips or only risky ones), pick the best by thumbnails, double-exposure/insert of a second take.
+- **Tagged lyrics** — paste Suno-style lyrics (`[Verse 1]`, `[Female]`, `[Male]`, a character name). Lines are timed with Whisper or roughly by the vocal stem, and every line goes to the right singer.
+- **Story mode** — a storyboard per song section: who is in the frame, where, what happens. Write it yourself, copy the brief into any AI chat and paste the answer back, or use a local OpenAI-compatible LLM (KoboldCpp, LM Studio, Ollama).
+- **Close-ups only** — a project mode with eyes, lips, hands and profile shots. Every member can also get a separate look (outfit, light) for one project.
+- **Takes** — up to 6 takes per clip (all clips or only risky ones), a grid overview with playback on hover, double-exposure/insert of a second take.
+- **Draft → final** — render the whole video as fast drafts, pick the takes you like, then finish only those with the same seed and motion (needs a two-pass workflow, an example is included).
 - **Rendering queue** — survives power outages and restarts (resumes from the unfinished clip), optional Telegram/Discord notifications.
 - **Stitching** — clips are placed on the song timeline by frames, with soft cuts, a fade-out and the original song in full (no lost audio between clips).
+- **Finishing** — color presets or your own `.cube` LUT, grain, sharpening, vignette, letterbox, glitches on the beat, song lyrics on screen, head-locked camera.
 - **Credits** — see [Video credits](#video-credits-and-the-invisible-watermark).
 
 ## Requirements
@@ -34,17 +39,19 @@ Interface languages: English · Русский · Українська · Españ
 - Custom nodes used by the example workflow:
   - **ComfyUI-H3-NativeAudioLock** — locks the song into the H3 audio latent, the core of the music sync. From [Shrek3OnVH5/MiniMax-H3-NativeAudio-MusicVideo-Workflow](https://github.com/Shrek3OnVH5/MiniMax-H3-NativeAudio-MusicVideo-Workflow) (copy `custom_nodes/ComfyUI-H3-NativeAudioLock` into `ComfyUI/custom_nodes`).
   - **Deno Custom Nodes** (by Deno2026, via ComfyUI Manager) — `(Deno) MiniMax H3 Multi Reference Image Loader` + `Reference to Video`. Optional: plain `LoadImage` nodes work too.
+  - Only for the two-pass (draft → final) workflow: [Minimax H3 Latent Upscaler](https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler) and [MiniMax H3 Audio T8](https://github.com/T8mars/comfyui-minimax-h3-audio-T8) (VRAM savers and saving the draft latent).
   - For vocal stems inside ComfyUI: **audio-separation-nodes-comfyui** (christian-byrne).
+- Optional: `pip install faster-whisper` (lyrics timing), a Python with OpenCV for the head-locked camera (found automatically if Lily Cut's or ComfyUI's Python has it; the YuNet face model in `models/` makes it more precise, see [models/README.md](models/README.md)).
 
 ## Quick start
 
 1. Download this repository and run `run_lily_cut.bat` (Windows) or `./run_lily_cut.sh`. The UI opens at http://127.0.0.1:8765.
-2. **ComfyUI:** open `workflows/H3_music_sync_API.json` (or your own H3 workflow), set your models, then **Workflow → Export (API)**. Disabled (bypassed) nodes are not exported.
+2. **ComfyUI:** open `workflows/H3_music_sync_API.json` (one pass), `workflows/H3_music_sync_2pass_draft_API.json` (two passes with a DRAFT switch) or your own H3 workflow, set your models, then **Workflow → Export (API)**. Disabled (bypassed) nodes are not exported.
 3. **Settings:** path to the exported `workflow_api.json`, ComfyUI address. Click **Check ComfyUI and workflow** — it lists the nodes it found.
 4. **Library:** characters (main reference image — ideally already holding the instrument), scenes, songs → **Analyze**.
 5. **Project:** cast, scene, song → **Build plan** → tweak templates/prompts → **Save** → **▶ Start render**.
 
-What Lily Cut fills in automatically: the prompt (node with “Prompt” in its title), images (Deno loader or LoadImage IDs), the song, trim start/duration, Duration, a fresh seed, the output file name.
+What Lily Cut fills in automatically: the prompt (node with “Prompt” in its title), images (Deno loader or LoadImage IDs), the song, trim start/duration, Duration, a fresh seed, the output file name. If a custom node was updated and got a new required parameter, Lily Cut fills in the node's own default value.
 
 ## Video credits and the invisible watermark
 

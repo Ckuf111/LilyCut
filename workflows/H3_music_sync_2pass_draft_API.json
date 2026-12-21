@@ -1,0 +1,680 @@
+{
+  "92": {
+    "inputs": {
+      "filename_prefix": "lilycut/clip",
+      "format": "auto",
+      "format.codec": "auto",
+      "codec": "auto",
+      "video": [
+        "130",
+        0
+      ]
+    },
+    "class_type": "SaveVideo",
+    "_meta": {
+      "title": "Save Video"
+    }
+  },
+  "115": {
+    "inputs": {
+      "aspect_ratio": "16:9 (Widescreen)",
+      "megapixels": 0.9,
+      "multiple": 32
+    },
+    "class_type": "ResolutionSelector",
+    "_meta": {
+      "title": "PASS 1: motion resolution (MP)"
+    }
+  },
+  "119": {
+    "inputs": {
+      "vae_name": "minimax_h3_video_vae_fp16.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Load VAE"
+    }
+  },
+  "120": {
+    "inputs": {
+      "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Load VAE"
+    }
+  },
+  "122": {
+    "inputs": {
+      "samples": [
+        "213",
+        0
+      ],
+      "vae": [
+        "119",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE Decode"
+    }
+  },
+  "123": {
+    "inputs": {
+      "sampler_name": "res_multistep"
+    },
+    "class_type": "KSamplerSelect",
+    "_meta": {
+      "title": "KSamplerSelect"
+    }
+  },
+  "124": {
+    "inputs": {
+      "scheduler": "simple",
+      "steps": [
+        "152",
+        0
+      ],
+      "denoise": 1,
+      "model": [
+        "145",
+        0
+      ]
+    },
+    "class_type": "BasicScheduler",
+    "_meta": {
+      "title": "Scheduler: pass 1"
+    }
+  },
+  "125": {
+    "inputs": {
+      "noise": [
+        "129",
+        0
+      ],
+      "guider": [
+        "126",
+        0
+      ],
+      "sampler": [
+        "123",
+        0
+      ],
+      "sigmas": [
+        "124",
+        0
+      ],
+      "latent_image": [
+        "145",
+        1
+      ]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "Sampler: pass 1 (motion)"
+    }
+  },
+  "126": {
+    "inputs": {
+      "model": [
+        "145",
+        0
+      ],
+      "conditioning": [
+        "161",
+        0
+      ]
+    },
+    "class_type": "BasicGuider",
+    "_meta": {
+      "title": "Guider: pass 1"
+    }
+  },
+  "127": {
+    "inputs": {
+      "unet_name": "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "Load Diffusion Model"
+    }
+  },
+  "128": {
+    "inputs": {
+      "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "Load CLIP"
+    }
+  },
+  "129": {
+    "inputs": {
+      "noise_seed": 875073891774469
+    },
+    "class_type": "RandomNoise",
+    "_meta": {
+      "title": "RandomNoise"
+    }
+  },
+  "130": {
+    "inputs": {
+      "fps": 24,
+      "bit_depth": 8,
+      "color_space": "sRGB",
+      "chroma_subsampling": "auto",
+      "codec": "none",
+      "images": [
+        "122",
+        0
+      ],
+      "audio": [
+        "145",
+        2
+      ]
+    },
+    "class_type": "CreateVideo",
+    "_meta": {
+      "title": "Create Video"
+    }
+  },
+  "131": {
+    "inputs": {
+      "expression": "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17",
+      "values.a": [
+        "132",
+        0
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "Math Expression"
+    }
+  },
+  "132": {
+    "inputs": {
+      "value": 10.1
+    },
+    "class_type": "PrimitiveFloat",
+    "_meta": {
+      "title": "Duration (seconds)"
+    }
+  },
+  "138": {
+    "inputs": {
+      "value": "(Lily Cut writes the prompt here)"
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "Prompt"
+    }
+  },
+  "143": {
+    "inputs": {
+      "audio": "song.mp3"
+    },
+    "class_type": "LoadAudio",
+    "_meta": {
+      "title": "LoadAudio: song (Lily Cut sets the file)"
+    }
+  },
+  "144": {
+    "inputs": {
+      "start_index": [
+        "159",
+        0
+      ],
+      "duration": [
+        "132",
+        0
+      ],
+      "audio": [
+        "143",
+        0
+      ]
+    },
+    "class_type": "TrimAudioDuration",
+    "_meta": {
+      "title": "TrimAudioDuration: clip window (Lily Cut sets start/duration)"
+    }
+  },
+  "145": {
+    "inputs": {
+      "model": [
+        "221",
+        0
+      ],
+      "av_latent": [
+        "161",
+        1
+      ],
+      "audio_vae": [
+        "120",
+        0
+      ],
+      "audio": [
+        "144",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3NativeAudioLock",
+    "_meta": {
+      "title": "Audio Lock: pass 1"
+    }
+  },
+  "150": {
+    "inputs": {
+      "lora_name": "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+      "strength_model": 1,
+      "model": [
+        "127",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "Turbo LoRA (4 steps)"
+    }
+  },
+  "151": {
+    "inputs": {
+      "switch": [
+        "155",
+        0
+      ],
+      "on_false": [
+        "127",
+        0
+      ],
+      "on_true": [
+        "150",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "Switch: model"
+    }
+  },
+  "152": {
+    "inputs": {
+      "switch": [
+        "155",
+        0
+      ],
+      "on_false": [
+        "153",
+        0
+      ],
+      "on_true": [
+        "154",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "Switch: steps"
+    }
+  },
+  "153": {
+    "inputs": {
+      "value": 20
+    },
+    "class_type": "PrimitiveInt",
+    "_meta": {
+      "title": "Steps (full mode)"
+    }
+  },
+  "154": {
+    "inputs": {
+      "value": 4
+    },
+    "class_type": "PrimitiveInt",
+    "_meta": {
+      "title": "Steps (Turbo LoRA)"
+    }
+  },
+  "155": {
+    "inputs": {
+      "value": false
+    },
+    "class_type": "PrimitiveBoolean",
+    "_meta": {
+      "title": "Turbo ON (4 steps): false = full, true = fast"
+    }
+  },
+  "158": {
+    "inputs": {
+      "value": 1
+    },
+    "class_type": "PrimitiveInt",
+    "_meta": {
+      "title": "Clip number (manual use only)"
+    }
+  },
+  "159": {
+    "inputs": {
+      "expression": "0.368 + 10.125 * (a - 1)",
+      "values.a": [
+        "158",
+        0
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "Track start (manual use only)"
+    }
+  },
+  "161": {
+    "inputs": {
+      "prompt": [
+        "138",
+        0
+      ],
+      "width": [
+        "115",
+        0
+      ],
+      "height": [
+        "115",
+        1
+      ],
+      "length": [
+        "131",
+        1
+      ],
+      "ref_image_size": "match",
+      "clip": [
+        "128",
+        0
+      ],
+      "vae": [
+        "119",
+        0
+      ],
+      "audio_vae": [
+        "120",
+        0
+      ],
+      "ref_images": [
+        "162",
+        0
+      ],
+      "ref_audios.ref_audio_0": [
+        "144",
+        0
+      ]
+    },
+    "class_type": "DenoMiniMaxH3ReferenceToVideo",
+    "_meta": {
+      "title": "(Deno) MiniMax H3 Reference to Video"
+    }
+  },
+  "162": {
+    "inputs": {
+      "image_paths": "",
+      "disabled_image_paths": "",
+      "audio_sources": "[]"
+    },
+    "class_type": "DenoMiniMaxH3ReferenceImageLoader",
+    "_meta": {
+      "title": "(Deno) MiniMax H3 Multi Reference Image Loader"
+    }
+  },
+  "200": {
+    "inputs": {
+      "value": 1.7
+    },
+    "class_type": "PrimitiveFloat",
+    "_meta": {
+      "title": "PASS 2: final megapixels"
+    }
+  },
+  "201": {
+    "inputs": {
+      "av_latent": [
+        "125",
+        1
+      ]
+    },
+    "class_type": "LTXVSeparateAVLatent",
+    "_meta": {
+      "title": "Separate AV Latent (after pass 1)"
+    }
+  },
+  "202": {
+    "inputs": {
+      "model_name": "minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors",
+      "mode": "megapixels",
+      "mode.megapixels": [
+        "200",
+        0
+      ],
+      "align": 32,
+      "device": "cuda",
+      "precision": "fp32",
+      "latent": [
+        "201",
+        0
+      ],
+      "enable_temporal_chunking": true,
+      "force_unload": true
+    },
+    "class_type": "MinimaxH3LatentUpscaler3D",
+    "_meta": {
+      "title": "Latent Upscaler 3D"
+    }
+  },
+  "203": {
+    "inputs": {
+      "video_latent": [
+        "202",
+        0
+      ],
+      "audio_latent": [
+        "201",
+        1
+      ]
+    },
+    "class_type": "LTXVConcatAVLatent",
+    "_meta": {
+      "title": "Concat AV Latent"
+    }
+  },
+  "204": {
+    "inputs": {
+      "model": [
+        "221",
+        0
+      ],
+      "av_latent": [
+        "203",
+        0
+      ],
+      "audio_vae": [
+        "120",
+        0
+      ],
+      "audio": [
+        "144",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3NativeAudioLock",
+    "_meta": {
+      "title": "Audio Lock: pass 2"
+    }
+  },
+  "205": {
+    "inputs": {
+      "model": [
+        "204",
+        0
+      ],
+      "conditioning": [
+        "161",
+        0
+      ]
+    },
+    "class_type": "BasicGuider",
+    "_meta": {
+      "title": "Guider: pass 2"
+    }
+  },
+  "206": {
+    "inputs": {
+      "value": 6
+    },
+    "class_type": "PrimitiveInt",
+    "_meta": {
+      "title": "Pass 2 steps (full mode)"
+    }
+  },
+  "207": {
+    "inputs": {
+      "value": 3
+    },
+    "class_type": "PrimitiveInt",
+    "_meta": {
+      "title": "Pass 2 steps (Turbo)"
+    }
+  },
+  "208": {
+    "inputs": {
+      "switch": [
+        "155",
+        0
+      ],
+      "on_false": [
+        "206",
+        0
+      ],
+      "on_true": [
+        "207",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "Switch: pass 2 steps"
+    }
+  },
+  "209": {
+    "inputs": {
+      "value": 0.3
+    },
+    "class_type": "PrimitiveFloat",
+    "_meta": {
+      "title": "Pass 2 denoise (0.25-0.4)"
+    }
+  },
+  "210": {
+    "inputs": {
+      "scheduler": "simple",
+      "steps": [
+        "208",
+        0
+      ],
+      "denoise": [
+        "209",
+        0
+      ],
+      "model": [
+        "204",
+        0
+      ]
+    },
+    "class_type": "BasicScheduler",
+    "_meta": {
+      "title": "Scheduler: pass 2"
+    }
+  },
+  "211": {
+    "inputs": {
+      "noise": [
+        "129",
+        0
+      ],
+      "guider": [
+        "205",
+        0
+      ],
+      "sampler": [
+        "123",
+        0
+      ],
+      "sigmas": [
+        "210",
+        0
+      ],
+      "latent_image": [
+        "204",
+        1
+      ]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "Sampler: pass 2 (details)"
+    }
+  },
+  "212": {
+    "inputs": {
+      "value": false
+    },
+    "class_type": "PrimitiveBoolean",
+    "_meta": {
+      "title": "DRAFT: true = pass 1 only (fast preview)"
+    }
+  },
+  "213": {
+    "inputs": {
+      "switch": [
+        "212",
+        0
+      ],
+      "on_false": [
+        "211",
+        0
+      ],
+      "on_true": [
+        "201",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "Switch: draft / final"
+    }
+  },
+  "220": {
+    "inputs": {
+      "head_chunks": 4,
+      "model": [
+        "151",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3LowVRAMAttentionT8Advanced",
+    "_meta": {
+      "title": "VRAM saver: attention by head groups"
+    }
+  },
+  "221": {
+    "inputs": {
+      "chunks": 2,
+      "seq_threshold": 4096,
+      "model": [
+        "220",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3ChunkFeedForwardT8Advanced",
+    "_meta": {
+      "title": "VRAM saver: chunked FFN"
+    }
+  }
+}
