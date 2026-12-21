@@ -3,6 +3,7 @@ studio_data/
 # downloaded models
 models/*.jit
 models/*.pt
+models/*.onnx
 __pycache__/
 *.pyc
 *.mp4
