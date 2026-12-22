@@ -707,5 +707,7 @@
  "Нода {0} обновилась: новый параметр {1} = {2} (по умолчанию)": "Node {0} wurde aktualisiert: neuer Parameter {1} = {2} (Standard)",
  "лицо удалось отследить только в {0}% кадров — стабилизация была бы хуже исходника": "das Gesicht ließ sich nur in {0}% der Bilder verfolgen, die Stabilisierung wäre schlechter als das Original",
  "не открылся файл: {0}": "Datei konnte nicht geöffnet werden: {0}",
- "в файле нет кадров": "die Datei enthält keine Bilder"
+ "в файле нет кадров": "die Datei enthält keine Bilder",
+ "Разделила слипшиеся дубли: {0} шт. Первые скачаю заново из ComfyUI.": "Zusammengefallene Takes getrennt: {0}. Die ersten werden erneut aus ComfyUI geladen.",
+ "Клип {0}, дубль {1}: скачан заново": "Clip {0}, Take {1}: erneut heruntergeladen"
 }

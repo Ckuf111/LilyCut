@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.2.3 (2026-12-22)
+
+### Fixed
+
+- Pressing the start button twice could launch two render queues at once. Every clip was then rendered twice, and both takes got the same number. Now only one queue can start. If you already have such takes, Lily Cut separates them at startup, makes a copy of the database first and downloads the overwritten files again from ComfyUI.
+- Story clips where nobody sings no longer get the audio with boosted vocals, which could make the lips move. They now get the regular song mix.
+- The plan now shows who sings in story moments marked with `[lips]`.
+
 ## 5.2.2 (2026-12-21)
 
 First public update since 5.0. It also includes everything from the local versions 5.1, 5.2 and 5.2.1.

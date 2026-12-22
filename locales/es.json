@@ -707,5 +707,7 @@
  "Нода {0} обновилась: новый параметр {1} = {2} (по умолчанию)": "El nodo {0} se actualizó: nuevo parámetro {1} = {2} (por defecto)",
  "лицо удалось отследить только в {0}% кадров — стабилизация была бы хуже исходника": "solo se pudo seguir la cara en el {0}% de los fotogramas; la estabilización quedaría peor que el original",
  "не открылся файл: {0}": "no se pudo abrir el archivo: {0}",
- "в файле нет кадров": "el archivo no tiene fotogramas"
+ "в файле нет кадров": "el archivo no tiene fotogramas",
+ "Разделила слипшиеся дубли: {0} шт. Первые скачаю заново из ComfyUI.": "Tomas fusionadas separadas: {0}. Las primeras se descargarán de nuevo desde ComfyUI.",
+ "Клип {0}, дубль {1}: скачан заново": "Clip {0}, toma {1}: descargada de nuevo"
 }

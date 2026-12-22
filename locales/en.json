@@ -707,5 +707,7 @@
  "Нода {0} обновилась: новый параметр {1} = {2} (по умолчанию)": "Node {0} was updated: new parameter {1} = {2} (default)",
  "лицо удалось отследить только в {0}% кадров — стабилизация была бы хуже исходника": "the face could be tracked in only {0}% of the frames, so stabilizing would look worse than the original",
  "не открылся файл: {0}": "could not open the file: {0}",
- "в файле нет кадров": "the file has no frames"
+ "в файле нет кадров": "the file has no frames",
+ "Разделила слипшиеся дубли: {0} шт. Первые скачаю заново из ComfyUI.": "Separated merged takes: {0}. The first ones will be downloaded again from ComfyUI.",
+ "Клип {0}, дубль {1}: скачан заново": "Clip {0}, take {1}: downloaded again"
 }

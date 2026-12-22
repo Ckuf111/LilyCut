@@ -9,7 +9,7 @@ import argparse, base64, copy, datetime, difflib, json, math, os, random, re, sh
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 
-LILYCUT_VERSION = "5.2.2"
+LILYCUT_VERSION = "5.2.3"
 LILYCUT_URL = "https://github.com/Ckuf111/LilyCut"   # попадает в метаданные роликов
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "studio_data")
@@ -514,8 +514,10 @@ def slot_vox(project, song, slot):
     return {"known": True, "active": on >= 2, "frac": round(on / max(len(beats), 1), 2), "intervals": [[round(s, 2), round(e, 2)] for s, e in iv]}
 
 def slot_sings(project, song, slot):
+    """Поёт ли кто-то в клипе: от этого зависит, какой звук получит H3 (усиленный вокал или песня как есть)."""
     ms = members(project); sing, _ = active_singers(project, slot, ms, slot_vox(project, song, slot), song)
     tpl = TPL.get(slot.get("template"))
+    if tpl and tpl["mode"] == "story": return bool(story_singers(project, slot, song, ms, sing))   # 5.2.3: немой сюжетный кадр — без усиленного вокала
     return bool(sing or (tpl and tpl.get("vocal") and singer_idx(ms) and str(slot.get("singer") or "") != "none"))
 
 def singer_idx(ms): return [i for i, m in enumerate(ms) if m.get("sings")]
@@ -1286,6 +1288,17 @@ def story_moment(action, k, K):
     i = k * n // K
     return parts[i], (k > 0 and (k - 1) * n // K == i)          # второй клип на то же предложение — пометка «повтор»
 
+def story_singers(project, slot, song, ms, sing):
+    """Кто из поющих реально поёт в сюжетном кадре: в кадре и (раскадровка разрешает петь или момент помечен «[lips]»). Те же правила, что в compose_story."""
+    if not ms: return []
+    key, _ = slot_section(project, song, slot); beat = story_beat(project, key) if key is not None else {}
+    focus = min(max(int(slot.get("focus") or 1), 1), len(ms)) - 1; who = story_who(project, beat, ms, focus)
+    if not beat.get("sing", True):
+        k, K = story_index(project, song, slot); action, _ = story_moment((beat.get("action") or "").strip(), k, K)
+        mc = re.match(r"\s*\[(\w+)\]\s*", action)
+        if not (mc and mc.group(1).lower() == "lips" and "lips" in CAMERAS): return []
+    return [i for i in sing if i in who]
+
 def compose_story(project, slot, ms, song, tpl):
     st = DB["settings"]; N = len(ms); key, sec = slot_section(project, song, slot); beat = story_beat(project, key) if key is not None else {}
     scene = find("scenes", slot_scene_id(project, song, slot)) or find("scenes", project.get("scene_id"))
@@ -1596,6 +1609,39 @@ def view_download(rel, dest):
     sub, _, fn = rel.rpartition("/")
     q = urllib.parse.urlencode({"filename": fn, "subfolder": sub, "type": "output"})
     with urllib.request.urlopen(HOST + "/view?" + q, timeout=600) as r, open(dest, "wb") as f: shutil.copyfileobj(r, f)
+
+def split_twin_takes():
+    """5.2.3: до этой версии двойной запуск рендера давал клипу два дубля с одним номером, и второй затирал локальный файл первого.
+    Второй получает свой номер и свои файлы, первый скачивается заново из ComfyUI (оригинал остался там). Возвращает [(проект, клип, дубль)]."""
+    todo = []
+    for proj in DB["projects"]:
+        for slot in proj.get("slots") or []:
+            seen = set()
+            for t in list(slot.get("takes") or []):
+                if t["id"] not in seen: seen.add(t["id"]); continue
+                if not todo: shutil.copy2(DBPATH, DBPATH + ".before_twins")
+                old = t["id"]; new = max(x["id"] for x in slot["takes"]) + 1
+                first = next(x for x in slot["takes"] if x["id"] == old); a, b = f"clip_{slot['n']:02d}_t{old}_", f"clip_{slot['n']:02d}_t{new}_"
+                def mv(rel):
+                    src = os.path.join(DATA, rel or ""); base = os.path.basename(src)
+                    if not rel or not base.startswith(a) or not os.path.isfile(src): return rel
+                    os.replace(src, os.path.join(os.path.dirname(src), b + base[len(a):]))
+                    return os.path.join(os.path.dirname(rel), b + base[len(a):]).replace("\\", "/")
+                shared = first.get("clip_local") == t.get("clip_local")
+                t["clip_local"] = mv(t.get("clip_local")); t["thumbs"] = [mv(x) for x in t.get("thumbs") or []]; t["id"] = new; seen.add(new)
+                if shared or not os.path.isfile(os.path.join(DATA, first.get("clip_local") or "-")): first["clip_local"] = None
+                first["thumbs"] = []; todo.append((proj, slot, first))
+    if todo: save_db(); log(tx("Разделила слипшиеся дубли: {0} шт. Первые скачаю заново из ComfyUI.", len(todo)))
+    return todo
+
+def refetch_takes(todo):
+    while todo:
+        if JOB["status"] in ("idle", "running", "paused", "done", "error") and find_host():
+            for x in list(todo):
+                proj, slot, take = x; todo.remove(x)
+                try: download_clip(proj, slot, take); save_db(); log(tx("Клип {0}, дубль {1}: скачан заново", f"{slot['n']:02d}", take["id"]))
+                except Exception as e: log(tx("Клип {0}: не удалось скачать копию ({1}); попробую при склейке", f"{slot['n']:02d}", e))
+        else: time.sleep(15)
 
 def pick_take(slot):
     ts = slot.get("takes") or []
@@ -2227,8 +2273,7 @@ def stitch_async(pid):
         with LOCK: JOB["status"] = status
     threading.Thread(target=run, daemon=True).start()
 
-def render_worker(pid):
-    with LOCK: JOB.update(project=pid, status="running", stop=False, current=None)
+def render_worker(pid):                                              # статус «running» уже поставил start_render
     try:
         proj = find("projects", pid); st = DB["settings"]
         wf0 = json.load(open(st["workflow_api"], encoding="utf-8"))
@@ -2329,8 +2374,16 @@ def start_render(pid):
     proj = find("projects", pid)
     if not proj: raise RuntimeError(tx("Нет такого проекта"))
     if not DB["settings"]["workflow_api"] or not os.path.exists(DB["settings"]["workflow_api"]): raise RuntimeError(tx("Укажите workflow_api.json в настройках"))
-    proj["status"] = "running"; save_db()
-    threading.Thread(target=render_worker, args=(pid,), daemon=True).start()
+    with LOCK:                                                       # проверка и захват одним шагом: двойной клик не запустит вторую очередь
+        if JOB["status"] == "running": raise RuntimeError(tx("Рендер уже идёт"))
+        if JOB["status"] == "stitching": raise RuntimeError(tx("Подождите: сейчас идёт рендер или склейка"))
+        JOB.update(project=pid, status="running", stop=False, current=None)
+    try:
+        proj["status"] = "running"; save_db()
+        threading.Thread(target=render_worker, args=(pid,), daemon=True).start()
+    except Exception:
+        with LOCK: JOB["status"] = "error"
+        raise
 
 # ----------------------------------------------------------------------------- HTTP
 def job_eta():
@@ -2480,8 +2533,7 @@ def annotate_vocals(p, slots):
         v = slot_vox(q, song, s); sing, whole, parts = sing_plan(q, s, ms, v, song); tpl = TPL.get(s.get("template"))
         if not sing and tpl and tpl.get("vocal") and singer_idx(ms) and str(s.get("singer") or "") != "none": sing, whole, parts = singer_idx(ms)[:1], True, None
         if tpl and tpl["mode"] == "story":                        # в сюжетном кадре поют только те, кто в кадре (и если в раскадровке sing)
-            key, _ = slot_section(q, song, s); b = story_beat(p, key); fc = min(max(int(s.get("focus") or 1), 1), max(len(ms), 1)) - 1
-            who = story_who(p, b, ms, fc) if ms else []; sing = [i for i in sing if i in who] if b.get("sing", True) else []
+            sing = story_singers(q, s, song, ms, sing)
         s["vox"] = dict(v, whole=whole); s["singing"] = [ms[i]["char"]["name"] for i in sing]
         key, sec = slot_section(q, song, s) if show_sec else (None, None)
         s["sec_name"] = sec["name"] if sec else ""
@@ -2702,6 +2754,8 @@ def main():
     global DB
     ap = argparse.ArgumentParser(); ap.add_argument("--host", default="127.0.0.1"); ap.add_argument("--port", type=int, default=8765); ap.add_argument("--no-browser", action="store_true")
     a = ap.parse_args(); os.makedirs(DATA, exist_ok=True); DB = load_db(); save_db()
+    twins = split_twin_takes()
+    if twins: threading.Thread(target=refetch_takes, args=(twins,), daemon=True).start()
     if a.host != "127.0.0.1": print(tx("ВНИМАНИЕ: сервер открыт для сети и не имеет пароля. Используйте только в доверенной локальной сети."))
     srv = ThreadingHTTPServer((a.host, a.port), H); url = f"http://{a.host}:{a.port}"; print("Lily Cut:", url)
     for p in DB["projects"]:                                       # автопродолжение после отключения света
