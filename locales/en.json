@@ -709,5 +709,8 @@
  "не открылся файл: {0}": "could not open the file: {0}",
  "в файле нет кадров": "the file has no frames",
  "Разделила слипшиеся дубли: {0} шт. Первые скачаю заново из ComfyUI.": "Separated merged takes: {0}. The first ones will be downloaded again from ComfyUI.",
- "Клип {0}, дубль {1}: скачан заново": "Clip {0}, take {1}: downloaded again"
+ "Клип {0}, дубль {1}: скачан заново": "Clip {0}, take {1}: downloaded again",
+ "Текст песни «{0}» изменён: время строк сброшено, разметьте его заново": "Lyrics of “{0}” changed: line timing was reset, time the lyrics again",
+ "Текст песни «{0}» изменён: ручных правок времени потеряно: {1}": "Lyrics of “{0}” changed: manual timing fixes lost: {1}",
+ "Текст сохранён, но время строк не размечено: нажмите «Разметить по времени»": "Lyrics saved, but the lines are not timed: press “Time the lyrics”"
 }

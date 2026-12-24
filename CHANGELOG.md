@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.2.4 (2026-12-24)
+
+### Fixed
+
+- Editing the lyrics no longer resets the line timing. Before this, any change to the text silently removed it, and the on-screen lyrics disappeared from the next stitch. Your manual timing fixes now stay with their lines, even if you add or remove lines around them.
+- If the timing is lost anyway (for example, you paste completely different lyrics), Lily Cut now tells you to time them again.
+- On-screen lyric lines no longer stay up long after they have been sung. The time on screen now depends on the length of the line.
+
 ## 5.2.3 (2026-12-22)
 
 ### Fixed

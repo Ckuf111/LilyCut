@@ -9,7 +9,7 @@ import argparse, base64, copy, datetime, difflib, json, math, os, random, re, sh
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 
-LILYCUT_VERSION = "5.2.3"
+LILYCUT_VERSION = "5.2.4"
 LILYCUT_URL = "https://github.com/Ckuf111/LilyCut"   # попадает в метаданные роликов
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "studio_data")
@@ -2031,7 +2031,16 @@ LYR_POS = [(0.07, 0.12), (0.58, 0.78), (0.09, 0.72), (0.55, 0.15), (0.30, 0.86),
 def lyric_lines(proj, song):
     stc = song_structure(song)
     if not stc: return []
-    return [{"t0": l["t0"], "t1": l["t1"], "text": l["text"]} for l in stc["lines"] if not l.get("backing") and l.get("t1", 0) > l.get("t0", 0)]
+    L = stc["lines"]; out = []
+    for i, l in enumerate(L):
+        if l.get("backing") or l.get("t1", 0) <= l.get("t0", 0): continue
+        n = len(l["text"]); t0, t1 = l["t0"], l["t1"]            # 5.2.4: строка не висит на экране дольше, чем её поют и читают
+        if l.get("src") == "manual" and not l.get("match"):      # начало поправлено руками, а длина была угадана: не гасим раньше времени
+            t1 = max(t1, t0 + 0.11 * n)
+            nx = next((x["t0"] for x in L[i + 1:] if x.get("t0", 0) > t0), None)
+            if nx is not None: t1 = min(t1, nx - 0.05)
+        out.append({"t0": t0, "t1": round(min(t1, t0 + max(4.0, 1.5 + 0.13 * n)), 2), "text": l["text"]})
+    return out
 def lyric_filters(look, W, H, cur, lines, workdir):
     """drawtext на каждую строку: появление 0.25 с, держится до конца строки, гаснет 0.6 с. Текст из файлов (без экранирования)."""
     lk = look or {}; font = lyric_font(lk.get("lyrics_font") or "sans")
@@ -2484,12 +2493,32 @@ def restructure(song):
     """Текст песни уже размечен: после нового анализа/вокала пересчитать время секций тем же способом."""
     stc = song.get("structure")
     if stc and stc.get("timed") and song.get("lyrics_text"): song["structure"] = build_structure(song, stc.get("method") or "auto")
+def lyric_key(t):
+    """Слова строки без пометок в скобках: «(whisper) Hello» и «Hello» — одна и та же строка."""
+    return " ".join(_toks(re.sub(r"\([^)]*\)", " ", t)) or _toks(t))
+def remap_lyrics_fix(old_lines, new_lines, fix):
+    """5.2.4: правка текста не сбрасывает ручные правки времени. -> (правки по новым номерам строк, сколько потеряно, сколько строк узнано)."""
+    A, B = [lyric_key(l["text"]) for l in old_lines], [lyric_key(l["text"]) for l in new_lines]; mp = {}
+    for op, a0, a1, b0, b1 in difflib.SequenceMatcher(None, A, B, autojunk=False).get_opcodes():
+        if op == "equal": mp.update({a0 + k: b0 + k for k in range(a1 - a0)})
+        elif op == "replace" and a1 - a0 == b1 - b0:             # строку чуть переписали
+            for k in range(a1 - a0):
+                if difflib.SequenceMatcher(None, A[a0 + k], B[b0 + k]).ratio() >= 0.6: mp[a0 + k] = b0 + k
+    out = {str(mp[int(k)]): v for k, v in (fix or {}).items() if int(k) in mp}
+    return out, len(fix or {}) - len(out), len(mp)
 def r_song_lyrics(d):
     """Текст песни с тегами: сохранить (text) и/или разметить по времени (align: auto | whisper | vocal)."""
     s = find("songs", d["id"])
     if not s: raise ValueError(tx("Нет такого трека"))
     if "text" in d and (d.get("text") or "") != (s.get("lyrics_text") or ""):
-        with LOCK: s["lyrics_text"] = d.get("text") or ""; s.pop("lyrics_fix", None); s["structure"] = build_structure(s, "none"); save_db()
+        old = song_structure(s); txt = d.get("text") or ""; fx, lost, same = {}, 0, 0
+        if old: fx, lost, same = remap_lyrics_fix(old["lines"], parse_lyrics(txt)["lines"], s.get("lyrics_fix"))
+        with LOCK:
+            s["lyrics_text"] = txt; s.pop("lyrics_fix", None)
+            if fx: s["lyrics_fix"] = fx
+            s["structure"] = build_structure(s, (old.get("method") or "auto") if same else "none"); save_db()
+        if old and not s["structure"].get("timed"): log(tx("Текст песни «{0}» изменён: время строк сброшено, разметьте его заново", s["name"]))
+        elif lost: log(tx("Текст песни «{0}» изменён: ручных правок времени потеряно: {1}", s["name"], lost))
     al = d.get("align")
     if al:
         if not (s.get("lyrics_text") or "").strip(): raise ValueError(tx("Сначала вставьте текст песни"))

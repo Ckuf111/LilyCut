@@ -709,5 +709,8 @@
  "не открылся файл: {0}": "Datei konnte nicht geöffnet werden: {0}",
  "в файле нет кадров": "die Datei enthält keine Bilder",
  "Разделила слипшиеся дубли: {0} шт. Первые скачаю заново из ComfyUI.": "Zusammengefallene Takes getrennt: {0}. Die ersten werden erneut aus ComfyUI geladen.",
- "Клип {0}, дубль {1}: скачан заново": "Clip {0}, Take {1}: erneut heruntergeladen"
+ "Клип {0}, дубль {1}: скачан заново": "Clip {0}, Take {1}: erneut heruntergeladen",
+ "Текст песни «{0}» изменён: время строк сброшено, разметьте его заново": "Text von „{0}“ geändert: Zeilen-Timing zurückgesetzt, bitte neu setzen",
+ "Текст песни «{0}» изменён: ручных правок времени потеряно: {1}": "Text von „{0}“ geändert: verlorene manuelle Timing-Korrekturen: {1}",
+ "Текст сохранён, но время строк не размечено: нажмите «Разметить по времени»": "Text gespeichert, aber die Zeilen haben kein Timing: „Timing setzen“ drücken"
 }

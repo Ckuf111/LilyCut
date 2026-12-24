@@ -709,5 +709,8 @@
  "не открылся файл: {0}": "no se pudo abrir el archivo: {0}",
  "в файле нет кадров": "el archivo no tiene fotogramas",
  "Разделила слипшиеся дубли: {0} шт. Первые скачаю заново из ComfyUI.": "Tomas fusionadas separadas: {0}. Las primeras se descargarán de nuevo desde ComfyUI.",
- "Клип {0}, дубль {1}: скачан заново": "Clip {0}, toma {1}: descargada de nuevo"
+ "Клип {0}, дубль {1}: скачан заново": "Clip {0}, toma {1}: descargada de nuevo",
+ "Текст песни «{0}» изменён: время строк сброшено, разметьте его заново": "Letra de «{0}» modificada: se ha perdido la sincronización, vuelve a sincronizarla",
+ "Текст песни «{0}» изменён: ручных правок времени потеряно: {1}": "Letra de «{0}» modificada: ajustes manuales de tiempo perdidos: {1}",
+ "Текст сохранён, но время строк не размечено: нажмите «Разметить по времени»": "Letra guardada, pero las líneas no están sincronizadas: pulsa «Sincronizar la letra»"
 }
